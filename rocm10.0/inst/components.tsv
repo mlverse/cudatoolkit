@@ -1,0 +1,17 @@
+component	package	version	filename	extract	linux_only
+core	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	share,.info	yes
+runtime	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hip-dev	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include,bin	yes
+rocblas	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hipblas	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hipfft	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hipsparse	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hipsolver	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+rocrand	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hiprand	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+miopen	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+rccl	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+rocthrust	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include	yes
+hipcub	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include	yes
+rocprim	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include	yes
+rocminfo	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	bin	yes

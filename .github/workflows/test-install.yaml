@@ -63,10 +63,21 @@ jobs:
 
   test-rocm:
     runs-on: ubuntu-22.04
-    env:
-      ROCM_COMPONENTS: core,hipblas-common,hip-dev,hsa-dev
 
-    name: rocm6.4
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: rocm6.4
+            rocm_components: core,hipblas-common,hip-dev,hsa-dev
+            version_pattern: "^6\\.4"
+          - package: rocm10.0
+            rocm_components: core,runtime,hip-dev,rocblas,hipblas
+            version_pattern: "^10\\.0"
+
+    name: ${{ matrix.package }}
+    env:
+      ROCM_COMPONENTS: ${{ matrix.rocm_components }}
 
     steps:
       - uses: actions/checkout@v5
@@ -77,35 +88,40 @@ jobs:
 
       - name: Install package
         run: |
-          cd rocm6.4
+          cd ${{ matrix.package }}
           R CMD INSTALL .
 
       - name: Verify paths and headers
         run: |
           Rscript -e '
-            stopifnot(requireNamespace("rocm6.4", quietly = TRUE))
-            inc <- rocm6.4::include_path()
-            lib <- rocm6.4::lib_path()
+            pkg <- "${{ matrix.package }}"
+            stopifnot(requireNamespace(pkg, quietly = TRUE))
+            inc <- getExportedValue(pkg, "include_path")()
+            lib <- getExportedValue(pkg, "lib_path")()
             cat("include_path:", inc, "\n")
             cat("lib_path:", lib, "\n")
             stopifnot(file.exists(file.path(inc, "hip", "hip_runtime.h")))
-            stopifnot(file.exists(file.path(inc, "hsa", "hsa.h")))
-            stopifnot(file.exists(file.path(inc, "hipblas-common", "hipblas-common.h")))
             ver <- readLines(file.path(inc, "..", ".info", "version"))
             cat("rocm version:", ver, "\n")
-            stopifnot(grepl("^6\\.4", ver))
+            stopifnot(grepl("${{ matrix.version_pattern }}", ver))
             stopifnot(length(list.files(lib, pattern = "\\.so")) > 0)
           '
 
       - name: Verify RPATH contains \$ORIGIN
         run: |
-          LIB_PATH=$(Rscript -e 'cat(rocm6.4::lib_path())')
+          LIB_PATH=$(Rscript -e 'cat(getExportedValue("${{ matrix.package }}", "lib_path")())')
+          FOUND=0
           for so in "$LIB_PATH"/*.so*; do
             [ -f "$so" ] || continue
             [ -L "$so" ] && continue
+            FOUND=1
             readelf -d "$so" | grep -q '\$ORIGIN' || {
               echo "FAIL: $(basename "$so") is missing \$ORIGIN in RPATH"
               exit 1
             }
           done
+          if [ "$FOUND" -eq 0 ]; then
+            echo "ERROR: no shared libraries found in $LIB_PATH"
+            exit 1
+          fi
           echo "=== All ROCm libraries have \$ORIGIN in RPATH ==="

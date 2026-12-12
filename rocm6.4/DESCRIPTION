@@ -1,14 +1,14 @@
 Package: rocm6.4
 Title: ROCm 6.4 Toolkit Libraries
-Version: 0.1.0
+Version: 0.1.1
 Authors@R:
-    person("Daniel", "Falbel", , "daniel@posit.co", role = c("aut", "cre"))
-Description: Provides ROCm 6.4 native libraries (HIP runtime, HSA,
-    rocBLAS, hipBLAS, hipBLASLt, hipFFT, hipSPARSE, hipSOLVER, rocRAND,
-    hipRAND, RCCL, MIOpen, device libraries, and their development headers)
-    by downloading pre-built packages from repo.radeon.com at install time.
-    Intended to be used as a dependency by packages that require ROCm
-    6.4.
+    person("Christophe", "Regouby", , "christophe.regouby@free.fr", role = c("aut", "cre"))
+Description: Provides ROCm 6.4 native libraries (HIP runtime,
+    rocBLAS, hipBLAS, hipFFT, hipSPARSE, hipSOLVER, rocRAND, hipRAND, RCCL,
+    MIOpen, and development headers) by downloading pre-built binaries at
+    install time (repo.radeon.com for ROCm 6.x, TheRock/repo.amd.com for
+    ROCm 10.x+). Intended to be used as a dependency by packages that require
+    ROCm 6.4.
 SystemRequirements: Linux x86_64; not supported on macOS or Windows.
 Imports: stats, utils
 License: MIT + file LICENSE

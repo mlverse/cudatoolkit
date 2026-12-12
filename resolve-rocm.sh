@@ -1,11 +1,12 @@
 #!/bin/sh
 
-# Regenerates rocm*/inst/components.tsv from the repo.radeon.com apt index.
+# Regenerates rocm*/inst/components.tsv.
 # Run from the repository root (or anywhere; paths are resolved relative to
-# this script). Requires curl/wget and gzip.
+# this script). Requires curl/wget and gzip (apt source only).
 #
-# The pinned versions come from the apt index of the configured suite, so
-# update ROCM_APT_SUITE when targeting a different Ubuntu release.
+# apt source (ROCm <= 6.x): pinned versions come from the apt index.
+# therock source (ROCm >= 7.x): generates a components.tsv for the TheRock
+# multi-arch tarball from repo.amd.com (or ROCM_THEROCK_BASE).
 
 set -e
 
@@ -67,8 +68,41 @@ for pkg_dir in "$SCRIPT_DIR"/rocm*/; do
   version_env="$pkg_dir/inst/rocm-version.env"
   [ -f "$version_env" ] || continue
 
-  unset ROCM_MINOR ROCM_MAJOR ROCM_PATCH ROCM_PREFIX ROCM_APT_BASE ROCM_APT_SUITE PKG_VERSION
+  unset ROCM_MINOR ROCM_MAJOR ROCM_PATCH ROCM_PREFIX ROCM_APT_BASE ROCM_APT_SUITE PKG_VERSION \
+        ROCM_SOURCE ROCM_THEROCK_BASE ROCM_THEROCK_TARBALL ROCM_VERSION ROCM_DEFAULT_COMPONENTS
   . "$version_env"
+  ROCM_SOURCE="${ROCM_SOURCE:-apt}"
+
+  if [ "$ROCM_SOURCE" = "therock" ]; then
+    ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://repo.amd.com/rocm/core/tarball}"
+    ROCM_VERSION="${ROCM_VERSION:-${ROCM_MINOR}.0}"
+    tarball="${ROCM_THEROCK_TARBALL:-therock-dist-linux-multiarch-${ROCM_VERSION}.tar.gz}"
+    url="${ROCM_THEROCK_BASE}/${tarball}"
+    echo "==> ${pkg_dir} (ROCm ${ROCM_MINOR}, TheRock)"
+    echo "    ${url}"
+    out="$pkg_dir/inst/components.tsv"
+    printf 'component\tpackage\tversion\tfilename\textract\tlinux_only\n' > "$out"
+    cat >> "$out" <<ROWS
+core	therock	${ROCM_VERSION}	${tarball}	share,.info	yes
+runtime	therock	${ROCM_VERSION}	${tarball}	lib	yes
+hip-dev	therock	${ROCM_VERSION}	${tarball}	include,bin	yes
+rocblas	therock	${ROCM_VERSION}	${tarball}	lib	yes
+hipblas	therock	${ROCM_VERSION}	${tarball}	lib	yes
+hipfft	therock	${ROCM_VERSION}	${tarball}	lib	yes
+hipsparse	therock	${ROCM_VERSION}	${tarball}	lib	yes
+hipsolver	therock	${ROCM_VERSION}	${tarball}	lib	yes
+rocrand	therock	${ROCM_VERSION}	${tarball}	lib	yes
+hiprand	therock	${ROCM_VERSION}	${tarball}	lib	yes
+miopen	therock	${ROCM_VERSION}	${tarball}	lib	yes
+rccl	therock	${ROCM_VERSION}	${tarball}	lib	yes
+rocthrust	therock	${ROCM_VERSION}	${tarball}	include	yes
+hipcub	therock	${ROCM_VERSION}	${tarball}	include	yes
+rocprim	therock	${ROCM_VERSION}	${tarball}	include	yes
+rocminfo	therock	${ROCM_VERSION}	${tarball}	bin	yes
+ROWS
+    echo "    wrote ${out}"
+    continue
+  fi
 
   index_gz="${TMPDIR}/Packages-${ROCM_MINOR}.gz"
   index_txt="${TMPDIR}/Packages-${ROCM_MINOR}"

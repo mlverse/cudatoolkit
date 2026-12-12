@@ -16,6 +16,7 @@ remotes::install_github("mlverse/cudatoolkit/cuda13.2")
 
 # Install a specific ROCm version (see ROCM.md for details)
 remotes::install_github("mlverse/cudatoolkit/rocm6.4")
+remotes::install_github("mlverse/cudatoolkit/rocm10.0")
 
 ```
 

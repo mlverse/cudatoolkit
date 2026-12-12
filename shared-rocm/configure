@@ -1,15 +1,20 @@
 #!/bin/sh
 
-# Downloads ROCm toolkit components from repo.radeon.com during package
-# installation. Component names and pinned versions are read from
-# inst/components.tsv (generated at build time by resolve-rocm.sh).
+# Downloads ROCm toolkit components during package installation.
+# Supports two sources (set by inst/rocm-version.env):
+#   - apt: repo.radeon.com .deb packages (ROCm <= 6.x)
+#   - therock: TheRock tarballs from repo.amd.com (ROCm >= 7.x)
+#
+# Component names and pinned versions are read from inst/components.tsv.
 #
 # Environment variables:
-#   ROCM_COMPONENTS  Comma-separated list of components to install.
-#                    Default: all components. Example: "runtime,rocblas,hipsparse"
-#   ROCM_PLATFORM    Only "linux-x64" is supported (ROCm packages are amd64).
-#   ROCM_APT_BASE    Override the apt repository base URL.
-#   ROCM_DEB_CACHE   Persistent directory for downloaded .deb files (optional).
+#   ROCM_COMPONENTS      Comma-separated list of components to install.
+#                        Default: value from rocm-version.env. Use "all" for all.
+#   ROCM_PLATFORM        Only "linux-x64" is supported.
+#   ROCM_APT_BASE        Override apt repository base URL (apt source).
+#   ROCM_DEB_CACHE       Persistent cache for downloaded .deb files (apt source).
+#   ROCM_THEROCK_BASE    Override TheRock tarball base URL (therock source).
+#   ROCM_TARBALL_CACHE   Persistent cache for downloaded tarballs (therock source).
 
 detect_platform() {
   if [ -n "$ROCM_PLATFORM" ]; then
@@ -87,75 +92,35 @@ extract_deb() {
   esac
 }
 
-if [ -f inst/rocm-version.env ]; then
-  . inst/rocm-version.env
-fi
-ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
-
-PLATFORM=$(detect_platform) || exit 1
-TMPDIR=$(mktemp -d)
-trap "rm -rf '$TMPDIR'" EXIT
-
-SELECTED_COMPONENTS="${ROCM_COMPONENTS:-}"
-if [ -z "$SELECTED_COMPONENTS" ]; then
-  SELECTED_COMPONENTS="${ROCM_DEFAULT_COMPONENTS:-}"
-fi
-case "$SELECTED_COMPONENTS" in
-  all) SELECTED_COMPONENTS="" ;;
-esac
-
-is_selected() {
-  comp="$1"
-  [ -z "$SELECTED_COMPONENTS" ] && return 0
-  echo ",$SELECTED_COMPONENTS," | grep -q ",${comp},"
+extract_archive() {
+  archive="$1"; dest="$2"
+  mkdir -p "$dest"
+  case "$archive" in
+    *.deb) extract_deb "$archive" "$dest" ;;
+    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$dest" ;;
+    *.tar.xz) tar -xJf "$archive" -C "$dest" ;;
+    *.tar.zst) tar --zstd -xf "$archive" -C "$dest" ;;
+    *) tar -xf "$archive" -C "$dest" ;;
+  esac
 }
 
-echo "=== ROCm Toolkit ==="
-echo "* Platform: ${PLATFORM}"
-if [ -n "$SELECTED_COMPONENTS" ]; then
-  echo "* Components: ${SELECTED_COMPONENTS}"
-fi
-echo ""
-
-mkdir -p inst/lib inst/include inst/rocm
-
-# Read components.tsv (skip header) and install each component
-tail -n +2 inst/components.tsv | while IFS="	" read -r component deb_package version filename extract linux_only; do
-  [ -z "$component" ] && continue
-
-  if ! is_selected "$component"; then
-    echo "* Skipping ${component} (not selected)"
-    continue
+find_therock_prefix() {
+  root="$1"
+  # TheRock tarballs usually extract to ./ with lib/include/bin at top level.
+  if [ -d "${root}/lib" ] || [ -d "${root}/include" ] || [ -d "${root}/bin" ]; then
+    echo "$root"
+    return 0
   fi
-
-  echo "* Installing ${component} (${deb_package} ${version})..."
-
-  deb_name=$(basename "$filename")
-  if [ -n "$ROCM_DEB_CACHE" ]; then
-    mkdir -p "$ROCM_DEB_CACHE"
-    deb_path="${ROCM_DEB_CACHE}/${deb_name}"
-  else
-    deb_path="${TMPDIR}/${deb_name}"
+  prefix=$(find "$root" -maxdepth 3 \( -name 'lib' -o -name 'include' -o -name 'bin' \) -type d -print -quit 2>/dev/null)
+  if [ -n "$prefix" ]; then
+    dirname "$prefix"
+    return 0
   fi
+  return 1
+}
 
-  if [ ! -f "$deb_path" ]; then
-    echo "  Downloading ${deb_name}..."
-    download_file "${ROCM_APT_BASE}/${filename}" "$deb_path"
-  fi
-
-  root="${TMPDIR}/root_${component}"
-  extract_deb "$deb_path" "$root"
-
-  prefix=""
-  [ -n "$ROCM_PREFIX" ] && prefix="${root}/${ROCM_PREFIX}"
-  if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
-    prefix=$(find "$root" -maxdepth 3 -type d -name 'rocm-*' -print -quit)
-  fi
-  if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
-    echo "  ERROR: Could not locate the ROCm prefix in ${deb_name}." >&2
-    exit 1
-  fi
-
+install_from_prefix() {
+  component="$1"; prefix="$2"; extract="$3"
   pkgdir="inst/rocm/${component}"
   mkdir -p "$pkgdir"
 
@@ -178,6 +143,10 @@ tail -n +2 inst/components.tsv | while IFS="	" read -r component deb_package ver
       # (include/hip, include/rocblas, ...) so a single include root works.
       mkdir -p inst/include
       cp -a "${prefix}/include/." inst/include/
+    elif [ "$dir" = ".info" ]; then
+      mkdir -p inst/.info
+      cp -a "${prefix}/.info/." inst/.info/
+      cp -a "${prefix}/.info" "$pkgdir/"
     else
       cp -a "${prefix}/${dir}" "$pkgdir/"
     fi
@@ -185,29 +154,150 @@ tail -n +2 inst/components.tsv | while IFS="	" read -r component deb_package ver
 
   # Expose ROCm version metadata next to each component.
   if [ -d "${prefix}/.info" ]; then
-    cp -a "${prefix}/.info" "$pkgdir/"
+    cp -a "${prefix}/.info" "$pkgdir/" 2>/dev/null || true
     mkdir -p inst/.info
-    cp -a "${prefix}/.info/." inst/.info/
+    cp -a "${prefix}/.info/." inst/.info/ 2>/dev/null || true
   fi
 
   if echo "$extract" | grep -q "bin"; then
     chmod +x "${pkgdir}"/bin/* 2>/dev/null || true
   fi
+}
 
-  rm -rf "$root"
-  [ -n "$ROCM_DEB_CACHE" ] || rm -f "$deb_path"
+if [ -f inst/rocm-version.env ]; then
+  . inst/rocm-version.env
+fi
+ROCM_SOURCE="${ROCM_SOURCE:-apt}"
+ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
+ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://repo.amd.com/rocm/core/tarball}"
+
+PLATFORM=$(detect_platform) || exit 1
+TMPDIR=$(mktemp -d)
+trap "rm -rf '$TMPDIR'" EXIT
+
+SELECTED_COMPONENTS="${ROCM_COMPONENTS:-}"
+if [ -z "$SELECTED_COMPONENTS" ]; then
+  SELECTED_COMPONENTS="${ROCM_DEFAULT_COMPONENTS:-}"
+fi
+case "$SELECTED_COMPONENTS" in
+  all) SELECTED_COMPONENTS="" ;;
+esac
+
+is_selected() {
+  comp="$1"
+  [ -z "$SELECTED_COMPONENTS" ] && return 0
+  echo ",$SELECTED_COMPONENTS," | grep -q ",${comp},"
+}
+
+echo "=== ROCm Toolkit ==="
+echo "* Platform: ${PLATFORM}"
+echo "* Source: ${ROCM_SOURCE}"
+if [ -n "$SELECTED_COMPONENTS" ]; then
+  echo "* Components: ${SELECTED_COMPONENTS}"
+fi
+echo ""
+
+mkdir -p inst/lib inst/include inst/rocm
+
+if [ "$ROCM_SOURCE" = "therock" ]; then
+  archive_name="${ROCM_THEROCK_TARBALL:-therock-dist-linux-multiarch-${ROCM_VERSION}.tar.gz}"
+  if [ -n "$ROCM_TARBALL_CACHE" ]; then
+    mkdir -p "$ROCM_TARBALL_CACHE"
+    archive_path="${ROCM_TARBALL_CACHE}/${archive_name}"
+  else
+    archive_path="${TMPDIR}/${archive_name}"
+  fi
+  if [ ! -f "$archive_path" ]; then
+    echo "* Downloading ${archive_name}..."
+    download_file "${ROCM_THEROCK_BASE}/${archive_name}" "$archive_path"
+  fi
+  root="${TMPDIR}/therock"
+  mkdir -p "$root"
+  echo "* Extracting ${archive_name}..."
+  extract_archive "$archive_path" "$root"
+  prefix=$(find_therock_prefix "$root") || {
+    echo "  ERROR: Could not locate ROCm prefix in ${archive_name}." >&2
+    exit 1
+  }
+
+  # TheRock tarball is monolithic; install shared dirs once, then create
+  # component marker dirs for API compatibility.
+  echo "* Installing shared ROCm payload..."
+  install_from_prefix "core" "$prefix" "lib,include,bin,share,.info"
   echo "  Done."
-done
+
+  tail -n +2 inst/components.tsv | while IFS="	" read -r component pkg version filename extract linux_only; do
+    [ -z "$component" ] && continue
+    if ! is_selected "$component"; then
+      echo "* Skipping ${component} (not selected)"
+      continue
+    fi
+    mkdir -p "inst/rocm/${component}/.info"
+    if [ -f "inst/.info/version" ]; then
+      cp "inst/.info/version" "inst/rocm/${component}/.info/version"
+    fi
+    echo "* Registered ${component}"
+  done
+else
+  # Read components.tsv (skip header) and install each component
+  tail -n +2 inst/components.tsv | while IFS="	" read -r component deb_package version filename extract linux_only; do
+    [ -z "$component" ] && continue
+
+    if ! is_selected "$component"; then
+      echo "* Skipping ${component} (not selected)"
+      continue
+    fi
+
+    echo "* Installing ${component} (${deb_package} ${version})..."
+
+    deb_name=$(basename "$filename")
+    if [ -n "$ROCM_DEB_CACHE" ]; then
+      mkdir -p "$ROCM_DEB_CACHE"
+      deb_path="${ROCM_DEB_CACHE}/${deb_name}"
+    else
+      deb_path="${TMPDIR}/${deb_name}"
+    fi
+
+    if [ ! -f "$deb_path" ]; then
+      echo "  Downloading ${deb_name}..."
+      download_file "${ROCM_APT_BASE}/${filename}" "$deb_path"
+    fi
+
+    root="${TMPDIR}/root_${component}"
+    extract_deb "$deb_path" "$root"
+
+    prefix=""
+    [ -n "$ROCM_PREFIX" ] && prefix="${root}/${ROCM_PREFIX}"
+    if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
+      prefix=$(find "$root" -maxdepth 3 -type d -name 'rocm-*' -print -quit)
+    fi
+    if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
+      echo "  ERROR: Could not locate the ROCm prefix in ${deb_name}." >&2
+      exit 1
+    fi
+
+    install_from_prefix "$component" "$prefix" "$extract"
+
+    rm -rf "$root"
+    [ -n "$ROCM_DEB_CACHE" ] || rm -f "$deb_path"
+    echo "  Done."
+  done
+fi
 
 # Copy .info/version into every component so `include_path(comp)/../.info`
 # resolves (used by tools/kit-lib.sh to verify the ROCm SDK version).
 if [ -f "inst/rocm/core/.info/version" ]; then
   mkdir -p inst/.info
   cp "inst/rocm/core/.info/version" "inst/.info/version"
+elif [ -n "${ROCM_VERSION:-}" ]; then
+  mkdir -p inst/.info
+  printf '%s\n' "$ROCM_VERSION" > "inst/.info/version"
+fi
+if [ -f "inst/.info/version" ]; then
   for d in inst/rocm/*/; do
     [ -d "$d" ] || continue
     mkdir -p "${d}.info"
-    cp "inst/rocm/core/.info/version" "${d}.info/version"
+    cp "inst/.info/version" "${d}.info/version"
   done
 fi
 
