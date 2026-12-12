@@ -2,7 +2,7 @@ Package: rocm{{ROCM_MINOR}}
 Title: ROCm {{ROCM_MINOR}} Toolkit Libraries
 Version: {{PKG_VERSION}}
 Authors@R:
-    person("Daniel", "Falbel", , "daniel@posit.co", role = c("aut", "cre"))
+    person("Christophe", "Regouby", , "christophe.regouby@free.fr", role = c("aut", "cre"))
 Description: Provides ROCm {{ROCM_MINOR}} native libraries (HIP runtime,
     rocBLAS, hipBLAS, hipFFT, hipSPARSE, hipSOLVER, rocRAND, hipRAND, RCCL,
     MIOpen, and development headers) by downloading pre-built binaries at

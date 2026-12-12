@@ -40,11 +40,11 @@ remotes::install_github("mlverse/cudatoolkit/rocm6.4", ref = "rocm6.4")
 
 Use `ROCM_COMPONENTS=all` to install every component. `miopen`, `rccl`, `hipblaslt` and the header-only Thrust/CUB/rocPRIM packages are opt-in.
 
-Installing **all components** is large (\~15 GB for ROCm 6.x): `rocblas` is \~3.6 GB, `hipblaslt` \~2.7 GB and `miopen` \~2.2 GB installed. Set `ROCM_DEB_CACHE` (ROCm 6.x) or `ROCM_TARBALL_CACHE` (ROCm 10.x) to a persistent directory to avoid re-downloading artifacts:
+Installing **all components** is large (\~15 GB for ROCm 6.x): `rocblas` is \~3.6 GB, `hipblaslt` \~2.7 GB and `miopen` \~2.2 GB installed. Downloads are cached in `ROCM_CACHE` (default `~/.cache/rocm`) to avoid re-downloading artifacts:
 
 ``` sh
-ROCM_DEB_CACHE=~/.cache/rocm-debs ROCM_COMPONENTS=all R CMD INSTALL rocm6.4
-ROCM_TARBALL_CACHE=~/.cache/therock ROCM_COMPONENTS=all R CMD INSTALL rocm10.0
+ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=all R CMD INSTALL rocm6.4
+ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=all R CMD INSTALL rocm10.0
 ```
 
 ### GPU-specific TheRock tarball (ROCm 10.x)
@@ -94,17 +94,19 @@ Sys.setenv(ROCM_PLATFORM = "linux-x64")
 
 ROCm 10.x tarballs are several GB. A progress bar is on by default and turned off in CI or when `ROCM_NO_PROGRESS` is set. Network behaviour can be tuned with:
 
-+-------------------------+-------------+---------------------------------------------+
-| Variable                | Default     | Purpose                                     |
-+=========================+=============+=============================================+
-| `ROCM_DOWNLOAD_TIMEOUT` | `21600`     | Overall budget per attempt (6h)             |
-+-------------------------+-------------+---------------------------------------------+
-| `ROCM_CONNECT_TIMEOUT`  | `60`        | Seconds to establish a connection           |
-+-------------------------+-------------+---------------------------------------------+
-| `ROCM_RETRIES`          | `10`        | Retries on connection failure (with resume) |
-+-------------------------+-------------+---------------------------------------------+
++-------------------------+-----------------+---------------------------------------------+
+| Variable                | Default         | Purpose                                     |
++=========================+=================+=============================================+
+| `ROCM_DOWNLOAD_TIMEOUT` | `21600`         | Overall budget per attempt (6h)             |
++-------------------------+-----------------+---------------------------------------------+
+| `ROCM_CONNECT_TIMEOUT`  | `60`            | Seconds to establish a connection           |
++-------------------------+-----------------+---------------------------------------------+
+| `ROCM_RETRIES`          | `10`            | Retries on connection failure (with resume) |
++-------------------------+-----------------+---------------------------------------------+
+| `ROCM_CACHE`            | `~/.cache/rocm` | Persistent download cache directory         |
++-------------------------+-----------------+---------------------------------------------+
 
-A stalled transfer is aborted (and resumed) after 120 s below 1 KB/s rather than failing the whole installation. When no cache is set, the partial download lives in `TMPDIR` and is discarded if the run aborts; set `ROCM_TARBALL_CACHE` to keep it and resume across runs.
+A stalled transfer is aborted (and resumed) after 120 s below 1 KB/s rather than failing the whole installation. Partial downloads are kept in `ROCM_CACHE` (default `~/.cache/rocm`) so a rerun resumes them.
 
 ## Usage
 
@@ -221,6 +223,6 @@ The kit stages libtorch with `--from-zip` and reads the SDK paths from `rocm_pat
 ## Open questions
 
 - `hipcc`/LLVM are not included yet. Building ROCm kernels from R needs `clang`/`lld` (the `rocm-llvm` package); add it when needed.
-- CI: a full install is too heavy for every run; the `test-rocm` job uses a small subset and `ROCM_DEB_CACHE` can be cached.
+- CI: a full install is too heavy for every run; the `test-rocm` job uses a small subset and the `ROCM_CACHE` directory can be cached.
 - Generate `man/` from the roxygen comments before a release (the package currently installs without help pages).
 - Compatibility with `load_cudatoolkit_libs()` in `{torch}` (package-name detection, ROCm vs CUDA) is still to be validated.

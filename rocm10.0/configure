@@ -11,13 +11,12 @@
 #   ROCM_COMPONENTS      Comma-separated list of components to install.
 #                        Default: value from rocm-version.env. Use "all" for all.
 #   ROCM_PLATFORM        Only "linux-x64" is supported.
+#   ROCM_CACHE           Persistent download cache (default: ~/.cache/rocm).
 #   ROCM_APT_BASE        Override apt repository base URL (apt source).
-#   ROCM_DEB_CACHE       Persistent cache for downloaded .deb files (apt source).
 #   ROCM_THEROCK_BASE    Override TheRock tarball base URL (therock source).
 #   ROCM_THEROCK_TARBALL Override TheRock tarball filename (default: auto-detect).
 #   TORCH_ROCM_ARCH      GPU arch selector (e.g. gfx90a; public PyTorch name).
 #   HSA_OVERRIDE_GFX_VERSION Runtime gfx version fallback (e.g. 9.0.12).
-#   ROCM_TARBALL_CACHE   Persistent cache for downloaded tarballs (therock source).
 #   ROCM_PROGRESS        Force (1) or disable (0) the download progress bar.
 #                        Default: on, except in CI or when ROCM_NO_PROGRESS is set.
 #   ROCM_NO_PROGRESS     Disable the download progress bar (e.g. for logs).
@@ -403,6 +402,7 @@ fi
 ROCM_SOURCE="${ROCM_SOURCE:-apt}"
 ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
 ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://stable.repo.amd.com/rocm/core/tarball}"
+ROCM_CACHE="${ROCM_CACHE:-${HOME}/.cache/rocm}"
 
 PLATFORM=$(detect_platform) || exit 1
 TMPDIR=$(mktemp -d)
@@ -434,23 +434,16 @@ mkdir -p inst/lib inst/include inst/rocm
 
 if [ "$ROCM_SOURCE" = "therock" ]; then
   archive_name=$(resolve_therock_tarball "$ROCM_THEROCK_BASE" "$ROCM_VERSION" "${ROCM_THEROCK_TARBALL_USER:-}")
-  if [ -n "$ROCM_TARBALL_CACHE" ]; then
-    mkdir -p "$ROCM_TARBALL_CACHE"
-    archive_path="${ROCM_TARBALL_CACHE}/${archive_name}"
-    archive_ok="${archive_path}.ok"
-  else
-    archive_path="${TMPDIR}/${archive_name}"
-    archive_ok=""
-  fi
-  if [ -n "$archive_ok" ] && [ -f "$archive_ok" ] && [ -f "$archive_path" ]; then
+  mkdir -p "$ROCM_CACHE"
+  archive_path="${ROCM_CACHE}/${archive_name}"
+  archive_ok="${archive_path}.ok"
+  if [ -f "$archive_ok" ] && [ -f "$archive_path" ]; then
     echo "* Using cached ${archive_name}"
   else
     echo "* Downloading ${archive_name} (resuming if a partial file exists)..."
     if ! download_file "${ROCM_THEROCK_BASE}/${archive_name}" "$archive_path"; then
       echo "  ERROR: Failed to download ${archive_name}." >&2
-      if [ -n "$archive_ok" ]; then
-        echo "  Partial file kept in ${archive_path}; rerun to resume." >&2
-      fi
+      echo "  Partial file kept in ${archive_path}; rerun to resume." >&2
       exit 1
     fi
   fi
@@ -462,7 +455,7 @@ if [ "$ROCM_SOURCE" = "therock" ]; then
     rm -f "$archive_path"
     exit 1
   fi
-  [ -n "$archive_ok" ] && touch "$archive_ok"
+  touch "$archive_ok"
   prefix=$(find_therock_prefix "$root") || {
     echo "  ERROR: Could not locate ROCm prefix in ${archive_name}." >&2
     exit 1
@@ -499,12 +492,8 @@ else
     echo "* Installing ${component} (${deb_package} ${version})..."
 
     deb_name=$(basename "$filename")
-    if [ -n "$ROCM_DEB_CACHE" ]; then
-      mkdir -p "$ROCM_DEB_CACHE"
-      deb_path="${ROCM_DEB_CACHE}/${deb_name}"
-    else
-      deb_path="${TMPDIR}/${deb_name}"
-    fi
+    mkdir -p "$ROCM_CACHE"
+    deb_path="${ROCM_CACHE}/${deb_name}"
 
     if [ ! -f "$deb_path" ]; then
       echo "  Downloading ${deb_name}..."
@@ -530,7 +519,6 @@ else
     install_from_prefix "$component" "$prefix" "$extract"
 
     rm -rf "$root"
-    [ -n "$ROCM_DEB_CACHE" ] || rm -f "$deb_path"
     echo "  Done."
   done
 fi
