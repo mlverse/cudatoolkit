@@ -15,6 +15,13 @@
 #   ROCM_DEB_CACHE       Persistent cache for downloaded .deb files (apt source).
 #   ROCM_THEROCK_BASE    Override TheRock tarball base URL (therock source).
 #   ROCM_TARBALL_CACHE   Persistent cache for downloaded tarballs (therock source).
+#   ROCM_PROGRESS        Force (1) or disable (0) the download progress bar.
+#                        Default: on, except in CI or when ROCM_NO_PROGRESS is set.
+#   ROCM_NO_PROGRESS     Disable the download progress bar (e.g. for logs).
+#   ROCM_CONNECT_TIMEOUT Seconds to wait for a connection (default: 60).
+#   ROCM_DOWNLOAD_TIMEOUT Overall transfer budget per attempt, in seconds
+#                        (default: 21600 = 6h). Downloads resume on retry.
+#   ROCM_RETRIES         Number of retries on network failure (default: 10).
 
 detect_platform() {
   if [ -n "$ROCM_PLATFORM" ]; then
@@ -49,12 +56,77 @@ detect_platform() {
   esac
 }
 
+# Downloaded artifacts can be several GB, so show a progress bar and resume
+# partial downloads. Progress is on by default, off in CI or via
+# ROCM_NO_PROGRESS; ROCM_PROGRESS=1/0 overrides both.
+use_progress() {
+  case "${ROCM_PROGRESS:-}" in
+    0|false|no|off) return 1 ;;
+    1|true|yes|on)  return 0 ;;
+  esac
+  for var in "${ROCM_NO_PROGRESS:-}" "${CI:-}"; do
+    case "$var" in
+      ""|0|false|no|off) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+ROCM_CONNECT_TIMEOUT="${ROCM_CONNECT_TIMEOUT:-60}"
+ROCM_DOWNLOAD_TIMEOUT="${ROCM_DOWNLOAD_TIMEOUT:-21600}"
+ROCM_RETRIES="${ROCM_RETRIES:-10}"
+
 download_file() {
   url="$1"; dest="$2"
   if command -v curl > /dev/null 2>&1; then
-    curl -fsSL -o "$dest" "$url"
+    # -C - resumes partial downloads; a stalled transfer is aborted after
+    # --speed-time and retried (resuming) instead of failing the whole run.
+    attempt=0
+    while :; do
+      if use_progress; then
+        curl -fL -S --progress-bar -C - \
+          --connect-timeout "$ROCM_CONNECT_TIMEOUT" \
+          --max-time "$ROCM_DOWNLOAD_TIMEOUT" \
+          --retry "$ROCM_RETRIES" --retry-delay 5 \
+          --speed-limit 1024 --speed-time 120 \
+          -o "$dest" "$url"
+      else
+        curl -fsSL -C - \
+          --connect-timeout "$ROCM_CONNECT_TIMEOUT" \
+          --max-time "$ROCM_DOWNLOAD_TIMEOUT" \
+          --retry "$ROCM_RETRIES" --retry-delay 5 \
+          --speed-limit 1024 --speed-time 120 \
+          -o "$dest" "$url"
+      fi
+      rc=$?
+
+      case "$rc" in
+        0) return 0 ;;
+        # 22 = HTTP error with -f (4xx/5xx): a retry will not help.
+        22) return "$rc" ;;
+        # Others are connection-level failures; retry with resume.
+      esac
+
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge "$ROCM_RETRIES" ]; then
+        return "$rc"
+      fi
+      echo "  Download interrupted (curl exit $rc); retrying $attempt/$ROCM_RETRIES..." >&2
+      sleep 5
+    done
   elif command -v wget > /dev/null 2>&1; then
-    wget -q -O "$dest" "$url"
+    if use_progress; then
+      wget -c --progress=bar:force:noscroll \
+        --tries="$ROCM_RETRIES" --timeout="$ROCM_CONNECT_TIMEOUT" \
+        --read-timeout=120 --waitretry=5 \
+        -O "$dest" "$url"
+    else
+      wget -q -c \
+        --tries="$ROCM_RETRIES" --timeout="$ROCM_CONNECT_TIMEOUT" \
+        --read-timeout=120 --waitretry=5 \
+        -O "$dest" "$url"
+    fi
   else
     echo "ERROR: Neither curl nor wget found." >&2
     exit 1
@@ -204,17 +276,32 @@ if [ "$ROCM_SOURCE" = "therock" ]; then
   if [ -n "$ROCM_TARBALL_CACHE" ]; then
     mkdir -p "$ROCM_TARBALL_CACHE"
     archive_path="${ROCM_TARBALL_CACHE}/${archive_name}"
+    archive_ok="${archive_path}.ok"
   else
     archive_path="${TMPDIR}/${archive_name}"
+    archive_ok=""
   fi
-  if [ ! -f "$archive_path" ]; then
-    echo "* Downloading ${archive_name}..."
-    download_file "${ROCM_THEROCK_BASE}/${archive_name}" "$archive_path"
+  if [ -n "$archive_ok" ] && [ -f "$archive_ok" ] && [ -f "$archive_path" ]; then
+    echo "* Using cached ${archive_name}"
+  else
+    echo "* Downloading ${archive_name} (resuming if a partial file exists)..."
+    if ! download_file "${ROCM_THEROCK_BASE}/${archive_name}" "$archive_path"; then
+      echo "  ERROR: Failed to download ${archive_name}." >&2
+      if [ -n "$archive_ok" ]; then
+        echo "  Partial file kept in ${archive_path}; rerun to resume." >&2
+      fi
+      exit 1
+    fi
   fi
   root="${TMPDIR}/therock"
   mkdir -p "$root"
   echo "* Extracting ${archive_name}..."
-  extract_archive "$archive_path" "$root"
+  if ! extract_archive "$archive_path" "$root"; then
+    echo "  ERROR: Failed to extract ${archive_name} (corrupt or truncated)." >&2
+    rm -f "$archive_path"
+    exit 1
+  fi
+  [ -n "$archive_ok" ] && touch "$archive_ok"
   prefix=$(find_therock_prefix "$root") || {
     echo "  ERROR: Could not locate ROCm prefix in ${archive_name}." >&2
     exit 1
@@ -260,7 +347,10 @@ else
 
     if [ ! -f "$deb_path" ]; then
       echo "  Downloading ${deb_name}..."
-      download_file "${ROCM_APT_BASE}/${filename}" "$deb_path"
+      if ! download_file "${ROCM_APT_BASE}/${filename}" "$deb_path"; then
+        echo "  ERROR: Failed to download ${deb_name}." >&2
+        exit 1
+      fi
     fi
 
     root="${TMPDIR}/root_${component}"
