@@ -14,6 +14,9 @@
 #   ROCM_APT_BASE        Override apt repository base URL (apt source).
 #   ROCM_DEB_CACHE       Persistent cache for downloaded .deb files (apt source).
 #   ROCM_THEROCK_BASE    Override TheRock tarball base URL (therock source).
+#   ROCM_THEROCK_TARBALL Override TheRock tarball filename (default: auto-detect).
+#   TORCH_ROCM_ARCH      GPU arch selector (e.g. gfx90a; public PyTorch name).
+#   HSA_OVERRIDE_GFX_VERSION Runtime gfx version fallback (e.g. 9.0.12).
 #   ROCM_TARBALL_CACHE   Persistent cache for downloaded tarballs (therock source).
 #   ROCM_PROGRESS        Force (1) or disable (0) the download progress bar.
 #                        Default: on, except in CI or when ROCM_NO_PROGRESS is set.
@@ -54,6 +57,156 @@ detect_platform() {
       exit 1
       ;;
   esac
+}
+
+# Map a gfx_target_version (from KFD topology) to a gfx arch name.
+# Encoding: major*10000 + minor*100 + stepping (e.g. 90012 -> gfx90c).
+gfx_from_target_version() {
+  v="$1"
+  case "$v" in
+    ''|*[!0-9]*|0) return 1 ;;
+  esac
+  major=$((v / 10000))
+  rem=$((v % 10000))
+  minor=$((rem / 100))
+  stepping=$((rem % 100))
+  if [ "$stepping" -le 9 ]; then
+    patch="$stepping"
+  else
+    # 10->a, 11->b, 12->c, ...
+    patch=$(awk -v n="$stepping" 'BEGIN{printf "%c", n + 87}')
+  fi
+  echo "gfx${major}${minor}${patch}"
+}
+
+# Map HSA_OVERRIDE_GFX_VERSION (M.m.p, e.g. 9.0.0 / 9.0.12) to gfx arch.
+gfx_from_hsa_override() {
+  ver="$1"
+  case "$ver" in
+    ''|*[!0-9.]*) return 1 ;;
+  esac
+  major=$(echo "$ver" | awk -F. '{print $1}')
+  minor=$(echo "$ver" | awk -F. '{print $2}')
+  stepping=$(echo "$ver" | awk -F. '{print $3}')
+  [ -n "$major" ] || return 1
+  [ -n "$minor" ] || minor=0
+  [ -n "$stepping" ] || stepping=0
+  case "$major$minor$stepping" in
+    *[!0-9]*) return 1 ;;
+  esac
+  if [ "$stepping" -le 9 ]; then
+    patch="$stepping"
+  else
+    patch=$(awk -v n="$stepping" 'BEGIN{printf "%c", n + 87}')
+  fi
+  echo "gfx${major}${minor}${patch}"
+}
+
+# Detect local AMD GPU gfx arch (safe, no root, no ROCm required).
+detect_local_gfx() {
+  for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+    [ -f "$prop" ] || continue
+    simd=$(awk '/^simd_count[[:space:]]/{print $2; exit}' "$prop")
+    ver=$(awk '/^gfx_target_version[[:space:]]/{print $2; exit}' "$prop")
+    case "${simd:-0}" in ''|*[!0-9]*|0) continue ;; esac
+    case "${ver:-0}" in ''|*[!0-9]*|0) continue ;; esac
+    gfx=$(gfx_from_target_version "$ver") || continue
+    echo "$gfx"
+    return 0
+  done
+
+  if command -v rocminfo > /dev/null 2>&1; then
+    gfx=$(rocminfo 2>/dev/null | sed -n 's/.*Name:[[:space:]]*\(gfx[0-9a-z]*\).*/\1/p' | head -1)
+    if [ -n "$gfx" ]; then
+      echo "$gfx"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# First gfx token from TORCH_ROCM_ARCH (public PyTorch build-time variable).
+gfx_from_torch_rocm_arch() {
+  archs="$1"
+  [ -n "$archs" ] || return 1
+  # split on ; , or whitespace
+  for token in $(echo "$archs" | tr ';,' '  '); do
+    case "$token" in
+      gfx[0-9a-zA-Z]*)
+        echo "$token" | tr 'A-Z' 'a-z'
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Candidate TheRock tarball names for a gfx arch (most specific first).
+therock_candidates() {
+  gfx="$1"; version="$2"
+  # exact arch name first (e.g. gfx90a, gfx908, gfx1151)
+  echo "therock-dist-linux-${gfx}-${version}.tar.gz"
+  case "$gfx" in
+    gfx942|gfx94*) echo "therock-dist-linux-gfx94X-dcgpu-${version}.tar.gz" ;;
+    gfx950)        echo "therock-dist-linux-gfx950-dcgpu-${version}.tar.gz" ;;
+    gfx110*)       echo "therock-dist-linux-gfx110X-all-${version}.tar.gz" ;;
+    gfx120*)       echo "therock-dist-linux-gfx120X-all-${version}.tar.gz" ;;
+    gfx115*)       echo "therock-dist-linux-gfx115X-all-${version}.tar.gz" ;;
+    gfx103*)       echo "therock-dist-linux-gfx103X-all-${version}.tar.gz" ;;
+    gfx101*)       echo "therock-dist-linux-gfx101X-dgpu-${version}.tar.gz" ;;
+    gfx125*)       echo "therock-dist-linux-gfx125X-dcgpu-${version}.tar.gz" ;;
+  esac
+  echo "therock-dist-linux-multiarch-${version}.tar.gz"
+}
+
+url_exists() {
+  url="$1"
+  if command -v curl > /dev/null 2>&1; then
+    curl -fsIL --connect-timeout 10 --max-time 20 -o /dev/null "$url" 2>/dev/null
+  elif command -v wget > /dev/null 2>&1; then
+    wget -q --spider --timeout=20 "$url" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+resolve_therock_tarball() {
+  base="$1"; version="$2"; explicit="$3"
+  if [ -n "$explicit" ] && [ "$explicit" != "auto" ]; then
+    echo "$explicit"
+    return 0
+  fi
+
+  gfx=""
+  source=""
+  if [ -n "${TORCH_ROCM_ARCH:-}" ]; then
+    gfx=$(gfx_from_torch_rocm_arch "$TORCH_ROCM_ARCH" || true)
+    [ -n "$gfx" ] && source="TORCH_ROCM_ARCH"
+  fi
+  if [ -z "$gfx" ] && [ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]; then
+    gfx=$(gfx_from_hsa_override "$HSA_OVERRIDE_GFX_VERSION" || true)
+    [ -n "$gfx" ] && source="HSA_OVERRIDE_GFX_VERSION"
+  fi
+  if [ -z "$gfx" ]; then
+    gfx=$(detect_local_gfx || true)
+    [ -n "$gfx" ] && source="local GPU (/sys/class/kfd or rocminfo)"
+  fi
+
+  if [ -n "$gfx" ]; then
+    echo "* Detected ROCm arch: ${gfx} (from ${source})" >&2
+    for name in $(therock_candidates "$gfx" "$version"); do
+      if url_exists "${base}/${name}"; then
+        echo "* Selected TheRock tarball: ${name}" >&2
+        echo "$name"
+        return 0
+      fi
+    done
+    echo "* No GPU-specific TheRock tarball found for ${gfx}; falling back to multiarch." >&2
+  else
+    echo "* No local AMD GPU detected (set TORCH_ROCM_ARCH or HSA_OVERRIDE_GFX_VERSION to select a GPU-specific tarball)." >&2
+  fi
+
+  echo "therock-dist-linux-multiarch-${version}.tar.gz"
 }
 
 # Downloaded artifacts can be several GB, so show a progress bar and resume
@@ -236,8 +389,16 @@ install_from_prefix() {
   fi
 }
 
+# Capture user-provided override before sourcing the package defaults.
+ROCM_THEROCK_TARBALL_USER_SET="${ROCM_THEROCK_TARBALL+yes}"
+ROCM_THEROCK_TARBALL_USER="${ROCM_THEROCK_TARBALL:-}"
+
 if [ -f inst/rocm-version.env ]; then
   . inst/rocm-version.env
+fi
+# A user-supplied env var wins over the package default.
+if [ "$ROCM_THEROCK_TARBALL_USER_SET" = "yes" ]; then
+  ROCM_THEROCK_TARBALL="$ROCM_THEROCK_TARBALL_USER"
 fi
 ROCM_SOURCE="${ROCM_SOURCE:-apt}"
 ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
@@ -272,7 +433,7 @@ echo ""
 mkdir -p inst/lib inst/include inst/rocm
 
 if [ "$ROCM_SOURCE" = "therock" ]; then
-  archive_name="${ROCM_THEROCK_TARBALL:-therock-dist-linux-multiarch-${ROCM_VERSION}.tar.gz}"
+  archive_name=$(resolve_therock_tarball "$ROCM_THEROCK_BASE" "$ROCM_VERSION" "${ROCM_THEROCK_TARBALL_USER:-}")
   if [ -n "$ROCM_TARBALL_CACHE" ]; then
     mkdir -p "$ROCM_TARBALL_CACHE"
     archive_path="${ROCM_TARBALL_CACHE}/${archive_name}"
