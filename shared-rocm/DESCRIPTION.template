@@ -6,7 +6,7 @@ Authors@R:
 Description: Provides ROCm {{ROCM_MINOR}} native libraries (HIP runtime,
     rocBLAS, hipBLAS, hipFFT, hipSPARSE, hipSOLVER, rocRAND, hipRAND, RCCL,
     MIOpen, and development headers) by downloading pre-built binaries at
-    install time (repo.radeon.com for ROCm 6.x, TheRock/repo.amd.com for
+    install time (repo.radeon.com for ROCm 6.x, TheRock/stable.repo.amd.com for
     ROCm 10.x+). Intended to be used as a dependency by packages that require
     ROCm {{ROCM_MINOR}}.
 SystemRequirements: Linux x86_64; not supported on macOS or Windows.

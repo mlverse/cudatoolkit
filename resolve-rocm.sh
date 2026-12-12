@@ -6,7 +6,7 @@
 #
 # apt source (ROCm <= 6.x): pinned versions come from the apt index.
 # therock source (ROCm >= 7.x): generates a components.tsv for the TheRock
-# multi-arch tarball from repo.amd.com (or ROCM_THEROCK_BASE).
+# multi-arch tarball from stable.repo.amd.com (or ROCM_THEROCK_BASE).
 
 set -e
 
@@ -74,7 +74,7 @@ for pkg_dir in "$SCRIPT_DIR"/rocm*/; do
   ROCM_SOURCE="${ROCM_SOURCE:-apt}"
 
   if [ "$ROCM_SOURCE" = "therock" ]; then
-    ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://repo.amd.com/rocm/core/tarball}"
+    ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://stable.repo.amd.com/rocm/core/tarball}"
     ROCM_VERSION="${ROCM_VERSION:-${ROCM_MINOR}.0}"
     tarball="${ROCM_THEROCK_TARBALL:-therock-dist-linux-multiarch-${ROCM_VERSION}.tar.gz}"
     url="${ROCM_THEROCK_BASE}/${tarball}"

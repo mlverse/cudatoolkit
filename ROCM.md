@@ -4,7 +4,7 @@ R packages that provide ROCm toolkit binaries at install time. Source packages
 are lightweight — components are fetched during installation.
 
 - ROCm 6.x: pre-built `.deb` packages from `repo.radeon.com` (no `apt install`).
-- ROCm 10.x: TheRock multi-arch tarballs from `repo.amd.com` (primary source,
+- ROCm 10.x: TheRock multi-arch tarballs from `stable.repo.amd.com` (primary source,
   per https://github.com/ROCm/TheRock/blob/main/RELEASES.md).
 
 ## Packages

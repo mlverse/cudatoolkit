@@ -3,7 +3,7 @@
 # Downloads ROCm toolkit components during package installation.
 # Supports two sources (set by inst/rocm-version.env):
 #   - apt: repo.radeon.com .deb packages (ROCm <= 6.x)
-#   - therock: TheRock tarballs from repo.amd.com (ROCm >= 7.x)
+#   - therock: TheRock tarballs from stable.repo.amd.com (ROCm >= 7.x)
 #
 # Component names and pinned versions are read from inst/components.tsv.
 #
@@ -169,7 +169,7 @@ if [ -f inst/rocm-version.env ]; then
 fi
 ROCM_SOURCE="${ROCM_SOURCE:-apt}"
 ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
-ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://repo.amd.com/rocm/core/tarball}"
+ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://stable.repo.amd.com/rocm/core/tarball}"
 
 PLATFORM=$(detect_platform) || exit 1
 TMPDIR=$(mktemp -d)
