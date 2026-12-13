@@ -343,6 +343,18 @@ find_therock_prefix() {
   return 1
 }
 
+# Merge the contents of a directory (including dotfiles) into an existing
+# destination. Uses mv so the extracted payload is moved instead of duplicated
+# on disk before TMPDIR is discarded.
+move_contents() {
+  src="$1"; dst="$2"
+  mkdir -p "$dst"
+  for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    mv "$entry" "$dst/"
+  done
+}
+
 install_from_prefix() {
   component="$1"; prefix="$2"; extract="$3"
   pkgdir="inst/rocm/${component}"
@@ -357,30 +369,32 @@ install_from_prefix() {
         [ -e "$entry" ] || continue
         if [ "$(basename "$entry")" = "cmake" ]; then
           mkdir -p "${pkgdir}/lib"
-          cp -a "$entry" "${pkgdir}/lib/"
+          mv "$entry" "${pkgdir}/lib/"
         else
-          cp -a "$entry" inst/lib/
+          mv "$entry" inst/lib/
         fi
       done
     elif [ "$dir" = "include" ]; then
       # Mirror /opt/rocm/include: headers are namespaced by component
       # (include/hip, include/rocblas, ...) so a single include root works.
-      mkdir -p inst/include
-      cp -a "${prefix}/include/." inst/include/
+      move_contents "${prefix}/include" inst/include
     elif [ "$dir" = ".info" ]; then
+      # Metadata is small and needed in two places, so move the component
+      # copy and replicate it into the shared .info root.
       mkdir -p inst/.info
-      cp -a "${prefix}/.info/." inst/.info/
-      cp -a "${prefix}/.info" "$pkgdir/"
+      mv "${prefix}/.info" "$pkgdir/"
+      cp -a "$pkgdir/.info/." inst/.info/
     else
-      cp -a "${prefix}/${dir}" "$pkgdir/"
+      mv "${prefix}/${dir}" "$pkgdir/"
     fi
   done
 
-  # Expose ROCm version metadata next to each component.
+  # Expose ROCm version metadata next to each component (when not already
+  # handled by the loop above).
   if [ -d "${prefix}/.info" ]; then
-    cp -a "${prefix}/.info" "$pkgdir/" 2>/dev/null || true
     mkdir -p inst/.info
-    cp -a "${prefix}/.info/." inst/.info/ 2>/dev/null || true
+    mv "${prefix}/.info" "$pkgdir/"
+    cp -a "$pkgdir/.info/." inst/.info/ 2>/dev/null || true
   fi
 
   if echo "$extract" | grep -q "bin"; then
