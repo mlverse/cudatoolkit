@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 
 # Downloads ROCm toolkit components during package installation.
 # Supports two sources (set by inst/rocm-version.env):
@@ -8,7 +9,9 @@
 # Component names and pinned versions are read from inst/components.tsv.
 #
 # Environment variables:
-#   ROCM_COMPONENTS      Comma-separated list of components to install.
+#   ROCM_COMPONENTS      Comma-separated list of components to install (apt source).
+#                        TheRock tarballs are monolithic; selection only records
+#                        component markers for API compatibility.
 #                        Default: value from rocm-version.env. Use "all" for all.
 #   ROCM_PLATFORM        Only "linux-x64" is supported.
 #   ROCM_CACHE           Persistent download cache (default: ~/.cache/rocm).
@@ -26,7 +29,7 @@
 #   ROCM_RETRIES         Number of retries on network failure (default: 10).
 
 detect_platform() {
-  if [ -n "$ROCM_PLATFORM" ]; then
+  if [ -n "${ROCM_PLATFORM:-}" ]; then
     case "$ROCM_PLATFORM" in
       linux-x64) echo "x86_64" ;;
       *)
@@ -101,8 +104,9 @@ gfx_from_hsa_override() {
   echo "gfx${major}${minor}${patch}"
 }
 
-# Detect local AMD GPU gfx arch (safe, no root, no ROCm required).
+# Detect local AMD GPU gfx arch(es) (safe, no root, no ROCm required).
 detect_local_gfx() {
+  found=""
   for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
     [ -f "$prop" ] || continue
     simd=$(awk '/^simd_count[[:space:]]/{print $2; exit}' "$prop")
@@ -110,18 +114,18 @@ detect_local_gfx() {
     case "${simd:-0}" in ''|*[!0-9]*|0) continue ;; esac
     case "${ver:-0}" in ''|*[!0-9]*|0) continue ;; esac
     gfx=$(gfx_from_target_version "$ver") || continue
-    echo "$gfx"
-    return 0
+    case " $found " in *" $gfx "*) ;; *) found="${found} ${gfx}" ;; esac
   done
 
-  if command -v rocminfo > /dev/null 2>&1; then
-    gfx=$(rocminfo 2>/dev/null | sed -n 's/.*Name:[[:space:]]*\(gfx[0-9a-z]*\).*/\1/p' | head -1)
-    if [ -n "$gfx" ]; then
-      echo "$gfx"
-      return 0
-    fi
+  if [ -z "$found" ] && command -v rocminfo > /dev/null 2>&1; then
+    for gfx in $(rocminfo 2>/dev/null | sed -n 's/.*Name:[[:space:]]*\(gfx[0-9a-z]*\).*/\1/p'); do
+      case " $found " in *" $gfx "*) ;; *) found="${found} ${gfx}" ;; esac
+    done
   fi
-  return 1
+
+  found=$(echo "$found" | awk '{$1=$1;print}')
+  [ -n "$found" ] || return 1
+  echo "$found"
 }
 
 # First gfx token from TORCH_ROCM_ARCH (public PyTorch build-time variable).
@@ -170,7 +174,7 @@ url_exists() {
 }
 
 resolve_therock_tarball() {
-  base="$1"; version="$2"; explicit="$3"
+  base="$1"; version="$2"; explicit="$3"; cache_dir="${4:-}"
   if [ -n "$explicit" ] && [ "$explicit" != "auto" ]; then
     echo "$explicit"
     return 0
@@ -192,15 +196,27 @@ resolve_therock_tarball() {
   fi
 
   if [ -n "$gfx" ]; then
-    echo "* Detected ROCm arch: ${gfx} (from ${source})" >&2
-    for name in $(therock_candidates "$gfx" "$version"); do
-      if url_exists "${base}/${name}"; then
-        echo "* Selected TheRock tarball: ${name}" >&2
-        echo "$name"
-        return 0
-      fi
+    set -- $gfx
+    if [ "$#" -gt 1 ]; then
+      echo "* Detected multiple ROCm arches: $* (from ${source}); using $1 (set TORCH_ROCM_ARCH to override)." >&2
+    else
+      echo "* Detected ROCm arch: $1 (from ${source})" >&2
+    fi
+    for arch in "$@"; do
+      for name in $(therock_candidates "$arch" "$version"); do
+        if [ -n "$cache_dir" ] && [ -f "${cache_dir}/${name}" ] && [ -f "${cache_dir}/${name}.ok" ]; then
+          echo "* Selected cached TheRock tarball: ${name}" >&2
+          echo "$name"
+          return 0
+        fi
+        if url_exists "${base}/${name}"; then
+          echo "* Selected TheRock tarball: ${name}" >&2
+          echo "$name"
+          return 0
+        fi
+      done
     done
-    echo "* No GPU-specific TheRock tarball found for ${gfx}; falling back to multiarch." >&2
+    echo "* No GPU-specific TheRock tarball found for $*; falling back to multiarch." >&2
   else
     echo "* No local AMD GPU detected (set TORCH_ROCM_ARCH or HSA_OVERRIDE_GFX_VERSION to select a GPU-specific tarball)." >&2
   fi
@@ -355,8 +371,43 @@ move_contents() {
   done
 }
 
+therock_component_patterns() {
+  # Space-separated shell globs (matched against basenames) for TheRock payload.
+  # Keep patterns specific to avoid pulling unrelated libraries.
+  case "$1" in
+    core)      echo "rocm-core* rocm_version* .info*" ;;
+    runtime)   echo "libamdhip64* libhiprtc* libhiprtc-builtins* libamd_comgr* libhsa-runtime64* librocm_smi64* librocprofiler* librocroller* liboam* libhsakmt* libdrm_amdgpu* libnuma* libelf* librocm-core* libamd_smi* libgoamdsmi* librocm_kpack* libhipblaslt-detection* libcltrace* libOpenCL* libamdsminic* librocfft* libdevice* libhost* librocfft-device* amd_comgr* hsa-runtime64*" ;;
+    hip-dev)   echo "hip hipblas hipblas-common hipblaslt hipcub hipfft hiprand hipsolver hipsparse hipsparselt miopen rocblas rocrand rocsolver rocsparse rocprim rocthrust rccl half rocwmma hipcc hipconfig hipcc.pl hipdemangle* amdgcn* hip-lang*" ;;
+    rocblas)   echo "librocblas* rocblas*" ;;
+    hipblas)   echo "libhipblas* hipblas*" ;;
+    hipblaslt) echo "libhipblaslt* hipblaslt*" ;;
+    hipfft)    echo "libhipfft* libhipfftw* hipfft* rocfft*" ;;
+    hipsparse) echo "libhipsparse* hipsparse*" ;;
+    hipsolver) echo "libhipsolver* hipsolver*" ;;
+    rocrand)   echo "librocrand* rocrand*" ;;
+    hiprand)   echo "libhiprand* hiprand*" ;;
+    miopen)    echo "libMIOpen* MIOpen* miopen*" ;;
+    rccl)      echo "librccl* rccl*" ;;
+    rocthrust) echo "thrust* rocthrust*" ;;
+    hipcub)    echo "hipcub* cub*" ;;
+    rocprim)   echo "rocprim*" ;;
+    rocminfo)  echo "rocminfo* rocm_agent_enumerator* rocminfo*" ;;
+    *)         echo "" ;;
+  esac
+}
+
+therock_name_matches() {
+  name="$1"; patterns="$2"
+  for pat in $patterns; do
+    case "$name" in
+      $pat) return 0 ;;
+    esac
+  done
+  return 1
+}
+
 install_from_prefix() {
-  component="$1"; prefix="$2"; extract="$3"
+  component="$1"; prefix="$2"; extract="$3"; patterns="${4:-}"
   pkgdir="inst/rocm/${component}"
   mkdir -p "$pkgdir"
 
@@ -367,34 +418,93 @@ install_from_prefix() {
       # the shared lib directory so a single lib_path() works for everything.
       for entry in "${prefix}/lib"/*; do
         [ -e "$entry" ] || continue
-        if [ "$(basename "$entry")" = "cmake" ]; then
-          mkdir -p "${pkgdir}/lib"
-          mv "$entry" "${pkgdir}/lib/"
-        else
-          mv "$entry" inst/lib/
+        base=$(basename "$entry")
+        if [ "$base" = "cmake" ]; then
+          if [ -z "$patterns" ]; then
+            mkdir -p "${pkgdir}/lib"
+            mv "$entry" "${pkgdir}/lib/"
+          else
+            for cm in "${entry}"/*; do
+              [ -e "$cm" ] || continue
+              cm_base=$(basename "$cm")
+              therock_name_matches "$cm_base" "$patterns" || continue
+              mkdir -p "${pkgdir}/lib/cmake"
+              cp -a "$cm" "${pkgdir}/lib/cmake/"
+            done
+          fi
+          continue
         fi
+        if [ -n "$patterns" ] && ! therock_name_matches "$base" "$patterns"; then
+          continue
+        fi
+        if [ -n "$patterns" ]; then cp -a "$entry" inst/lib/; else mv "$entry" inst/lib/; fi
       done
     elif [ "$dir" = "include" ]; then
       # Mirror /opt/rocm/include: headers are namespaced by component
       # (include/hip, include/rocblas, ...) so a single include root works.
-      move_contents "${prefix}/include" inst/include
+      if [ -z "$patterns" ]; then
+        move_contents "${prefix}/include" inst/include
+      else
+        for entry in "${prefix}/include"/* "${prefix}/include"/.[!.]* "${prefix}/include"/..?*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base=$(basename "$entry")
+          therock_name_matches "$base" "$patterns" || continue
+          cp -a "$entry" inst/include/
+        done
+      fi
+    elif [ "$dir" = "bin" ]; then
+      mkdir -p "${pkgdir}/bin"
+      for entry in "${prefix}/bin"/*; do
+        [ -e "$entry" ] || continue
+        base=$(basename "$entry")
+        if [ -n "$patterns" ] && ! therock_name_matches "$base" "$patterns"; then
+          continue
+        fi
+        if [ -n "$patterns" ]; then cp -a "$entry" "${pkgdir}/bin/"; else mv "$entry" "${pkgdir}/bin/"; fi
+      done
     elif [ "$dir" = ".info" ]; then
-      # Metadata is small and needed in two places, so move the component
-      # copy and replicate it into the shared .info root.
+      # Metadata is small; keep under component and replicate to shared root.
       mkdir -p inst/.info
-      mv "${prefix}/.info" "$pkgdir/"
+      cp -a "${prefix}/.info" "$pkgdir/"
       cp -a "$pkgdir/.info/." inst/.info/
+    elif [ "$dir" = "share" ]; then
+      mkdir -p "${pkgdir}/share"
+      if [ -z "$patterns" ]; then
+        move_contents "${prefix}/share" "${pkgdir}/share"
+      else
+        for entry in "${prefix}/share"/* "${prefix}/share"/.[!.]* "${prefix}/share"/..?*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base=$(basename "$entry")
+          therock_name_matches "$base" "$patterns" || continue
+          cp -a "$entry" "${pkgdir}/share/"
+        done
+      fi
     else
-      mv "${prefix}/${dir}" "$pkgdir/"
+      if [ -n "$patterns" ]; then
+        mkdir -p "${pkgdir}/${dir}"
+        for entry in "${prefix}/${dir}"/* "${prefix}/${dir}"/.[!.]* "${prefix}/${dir}"/..?*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base=$(basename "$entry")
+          therock_name_matches "$base" "$patterns" || continue
+          cp -a "$entry" "${pkgdir}/${dir}/"
+        done
+      else
+        mv "${prefix}/${dir}" "$pkgdir/"
+      fi
     fi
   done
 
   # Expose ROCm version metadata next to each component (when not already
   # handled by the loop above).
-  if [ -d "${prefix}/.info" ]; then
+  if [ -d "${prefix}/.info" ] && [ ! -d "${pkgdir}/.info" ]; then
     mkdir -p inst/.info
-    mv "${prefix}/.info" "$pkgdir/"
+    cp -a "${prefix}/.info" "$pkgdir/"
     cp -a "$pkgdir/.info/." inst/.info/ 2>/dev/null || true
+  fi
+  if [ -f "${prefix}/share/rocm-core/.info/version" ] && [ ! -f "${pkgdir}/.info/version" ]; then
+    mkdir -p "${pkgdir}/.info" inst/.info
+    cp "${prefix}/share/rocm-core/.info/version" "${pkgdir}/.info/version"
+    cp "${prefix}/share/rocm-core/.info/version" "inst/.info/version" 2>/dev/null || true
   fi
 
   if echo "$extract" | grep -q "bin"; then
@@ -409,14 +519,14 @@ ROCM_THEROCK_TARBALL_USER="${ROCM_THEROCK_TARBALL:-}"
 if [ -f inst/rocm-version.env ]; then
   . inst/rocm-version.env
 fi
-# A user-supplied env var wins over the package default.
+# A user-supplied env var wins over the package default (empty means auto).
 if [ "$ROCM_THEROCK_TARBALL_USER_SET" = "yes" ]; then
   ROCM_THEROCK_TARBALL="$ROCM_THEROCK_TARBALL_USER"
 fi
 ROCM_SOURCE="${ROCM_SOURCE:-apt}"
 ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
 ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://stable.repo.amd.com/rocm/core/tarball}"
-ROCM_CACHE="${ROCM_CACHE:-${HOME}/.cache/rocm}"
+ROCM_CACHE="${ROCM_CACHE:-${HOME:-/tmp}/.cache/rocm}"
 
 PLATFORM=$(detect_platform) || exit 1
 TMPDIR=$(mktemp -d)
@@ -447,8 +557,11 @@ echo ""
 mkdir -p inst/lib inst/include inst/rocm
 
 if [ "$ROCM_SOURCE" = "therock" ]; then
-  archive_name=$(resolve_therock_tarball "$ROCM_THEROCK_BASE" "$ROCM_VERSION" "${ROCM_THEROCK_TARBALL_USER:-}")
   mkdir -p "$ROCM_CACHE"
+  if [ -n "$SELECTED_COMPONENTS" ]; then
+    echo "* Note: TheRock tarballs are monolithic; ROCM_COMPONENTS filters installed files after extraction but does not reduce download size."
+  fi
+  archive_name=$(resolve_therock_tarball "$ROCM_THEROCK_BASE" "$ROCM_VERSION" "${ROCM_THEROCK_TARBALL_USER:-}" "$ROCM_CACHE")
   archive_path="${ROCM_CACHE}/${archive_name}"
   archive_ok="${archive_path}.ok"
   if [ -f "$archive_ok" ] && [ -f "$archive_path" ]; then
@@ -475,27 +588,49 @@ if [ "$ROCM_SOURCE" = "therock" ]; then
     exit 1
   }
 
-  # TheRock tarball is monolithic; install shared dirs once, then create
-  # component marker dirs for API compatibility.
-  echo "* Installing shared ROCm payload..."
-  install_from_prefix "core" "$prefix" "lib,include,bin,share,.info"
-  echo "  Done."
-
-  tail -n +2 inst/components.tsv | while IFS="	" read -r component pkg version filename extract linux_only; do
-    [ -z "$component" ] && continue
-    if ! is_selected "$component"; then
-      echo "* Skipping ${component} (not selected)"
-      continue
+  # TheRock tarball is monolithic (downloaded once), but we can filter what
+  # gets installed from the extracted payload using ROCM_COMPONENTS.
+  if [ -z "$SELECTED_COMPONENTS" ]; then
+    echo "* Installing full ROCm payload (all components)..."
+    if ! install_from_prefix "core" "$prefix" "lib,include,bin,share,.info"; then
+      echo "  ERROR: Failed to install ROCm payload from ${archive_name}." >&2
+      exit 1
     fi
-    mkdir -p "inst/rocm/${component}/.info"
-    if [ -f "inst/.info/version" ]; then
-      cp "inst/.info/version" "inst/rocm/${component}/.info/version"
-    fi
-    echo "* Registered ${component}"
-  done
+    tail -n +2 inst/components.tsv > "${TMPDIR}/components.tsv"
+    while IFS="	" read -r component pkg version filename extract linux_only; do
+      [ -z "$component" ] && continue
+      mkdir -p "inst/rocm/${component}/.info"
+      if [ -f "inst/.info/version" ]; then
+        cp "inst/.info/version" "inst/rocm/${component}/.info/version"
+      fi
+    done < "${TMPDIR}/components.tsv"
+    echo "  Done."
+  else
+    tail -n +2 inst/components.tsv > "${TMPDIR}/components.tsv"
+    while IFS="	" read -r component pkg version filename extract linux_only; do
+      [ -z "$component" ] && continue
+      if ! is_selected "$component"; then
+        echo "* Skipping ${component} (not selected)"
+        continue
+      fi
+      patterns=$(therock_component_patterns "$component")
+      if [ -z "$patterns" ]; then
+        echo "* Warning: no TheRock install pattern for ${component}; skipping payload copy (marker only)." >&2
+        mkdir -p "inst/rocm/${component}/.info"
+        continue
+      fi
+      echo "* Installing ${component} (filtered from ${archive_name})..."
+      if ! install_from_prefix "$component" "$prefix" "$extract" "$patterns"; then
+        echo "  ERROR: Failed to install ${component} from ${archive_name}." >&2
+        exit 1
+      fi
+      echo "  Done."
+    done < "${TMPDIR}/components.tsv"
+  fi
 else
   # Read components.tsv (skip header) and install each component
-  tail -n +2 inst/components.tsv | while IFS="	" read -r component deb_package version filename extract linux_only; do
+  tail -n +2 inst/components.tsv > "${TMPDIR}/components.tsv"
+  while IFS="	" read -r component deb_package version filename extract linux_only; do
     [ -z "$component" ] && continue
 
     if ! is_selected "$component"; then
@@ -518,10 +653,14 @@ else
     fi
 
     root="${TMPDIR}/root_${component}"
-    extract_deb "$deb_path" "$root"
+    if ! extract_deb "$deb_path" "$root"; then
+      echo "  ERROR: Failed to extract ${deb_name} (corrupt or truncated)." >&2
+      rm -f "$deb_path"
+      exit 1
+    fi
 
     prefix=""
-    [ -n "$ROCM_PREFIX" ] && prefix="${root}/${ROCM_PREFIX}"
+    [ -n "${ROCM_PREFIX:-}" ] && prefix="${root}/${ROCM_PREFIX}"
     if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
       prefix=$(find "$root" -maxdepth 3 -type d -name 'rocm-*' -print -quit)
     fi
@@ -530,11 +669,14 @@ else
       exit 1
     fi
 
-    install_from_prefix "$component" "$prefix" "$extract"
+    if ! install_from_prefix "$component" "$prefix" "$extract"; then
+      echo "  ERROR: Failed to install ${component} from ${deb_name}." >&2
+      exit 1
+    fi
 
     rm -rf "$root"
     echo "  Done."
-  done
+  done < "${TMPDIR}/components.tsv"
 fi
 
 # Copy .info/version into every component so `include_path(comp)/../.info`
@@ -575,7 +717,7 @@ get_patchelf() {
   echo "${PATCHELF_DIR}/patchelf-${PATCHELF_VERSION}.data/scripts/patchelf"
 }
 
-PATCHELF_BIN=$(get_patchelf)
+PATCHELF_BIN=$(get_patchelf || true)
 if [ -n "$PATCHELF_BIN" ]; then
   echo "* Patching RPATH with \$ORIGIN (--force-rpath so it takes precedence over LD_LIBRARY_PATH)..."
   for so in inst/lib/*.so*; do

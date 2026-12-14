@@ -31,26 +31,34 @@ remotes::install_github("mlverse/cudatoolkit/rocm10.0")
 
 ### Installing specific components
 
-By default, a lean set of components is installed (runtime, HSA, HIP headers, device libs, comgr, rocBLAS/hipBLAS, hipFFT, hipSPARSE, hipSOLVER, rocRAND/hipRAND and their `-dev` packages). Set the `ROCM_COMPONENTS` environment variable to install only what you need:
+`ROCM_COMPONENTS` selects which components are installed (comma-separated names from `inst/components.tsv`, or `all`).
+
+**ROCm 6.x (apt `.deb` packages):** selection controls what is downloaded and installed. The default is a lean set (runtime, HSA, HIP headers, device libs, comgr, rocBLAS/hipBLAS, hipFFT, hipSPARSE, hipSOLVER, rocRAND/hipRAND and their `-dev` packages). `miopen`, `rccl`, `hipblaslt` and the header-only Thrust/CUB/rocPRIM packages are opt-in.
 
 ``` r
 Sys.setenv(ROCM_COMPONENTS = "runtime,rocblas,hipblas-common")
 remotes::install_github("mlverse/cudatoolkit/rocm6.4", ref = "rocm6.4")
 ```
 
-Use `ROCM_COMPONENTS=all` to install every component. `miopen`, `rccl`, `hipblaslt` and the header-only Thrust/CUB/rocPRIM packages are opt-in.
-
-Installing **all components** is large (\~15 GB for ROCm 6.x): `rocblas` is \~3.6 GB, `hipblaslt` \~2.7 GB and `miopen` \~2.2 GB installed. Downloads are cached in `ROCM_CACHE` (default `~/.cache/rocm`) to avoid re-downloading artifacts:
+Installing **all components** is large (\~15 GB for ROCm 6.x): `rocblas` is \~3.6 GB, `hipblaslt` \~2.7 GB and `miopen` \~2.2 GB installed.
 
 ``` sh
 ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=all R CMD INSTALL rocm6.4
-ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=all R CMD INSTALL rocm10.0
 ```
+
+**ROCm 10.x (TheRock tarball):** the tarball is downloaded and extracted as a whole, so `ROCM_COMPONENTS` does **not** reduce download size or extraction peak. After extraction, `configure` installs only the selected component payloads (matching libraries, headers, binaries, and CMake/share metadata), which can reduce the final installed size. Component dependencies are not resolved automatically; include prerequisites such as `core`, `runtime`, and `hip-dev` when needed. The package default is `all`.
+
+``` sh
+# Install only selected ROCm 10.x components (smaller installed footprint)
+ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=core,runtime,hip-dev,rocblas,hipblas R CMD INSTALL rocm10.0
+```
+
+To reduce download size, select a GPU-specific TheRock tarball (see below). Downloads are cached in `ROCM_CACHE` (default `~/.cache/rocm`) to avoid re-downloading artifacts.
 
 ### Selecting a GPU-specific TheRock tarball (ROCm 10.x)
 
-The default multiarch TheRock tarball is large (about 8.8 GB to download for ROCm 10.0.0, 2x20GB more for extract and installed; plan for several tens of GB of free disk space).
-The ROCm 10.x package attempts to detect the local AMD GPU and downloads a matching GPU-specific tarball when available, with a much smaller size than the multiarch tarball.
+The default multiarch TheRock tarball is large (about 8.8 GB to download for ROCm 10.0.0, plus roughly 2 x 20 GB for extraction and the installed payload; plan for several tens of GB of free disk space).
+The ROCm 10.x package attempts to detect the local AMD GPU and downloads a matching GPU-specific tarball when available, which is much smaller than the multiarch tarball.
 
 If detection fails or if you need to override the GPU gfx model, you can use:
 
@@ -68,7 +76,7 @@ For ROCM 10.x package installs, `configure` selects a tarball before download in
 
 1.  `TORCH_ROCM_ARCH` (build-time, PyTorch) — first `gfx*` token is used (e.g. `gfx90a` or `gfx90a;gfx942`).
 2.  `HSA_OVERRIDE_GFX_VERSION` (runtime) — converted to a `gfx` arch (e.g. `9.0.0` -\> `gfx900`, `9.0.12` -\> `gfx90c`).
-3.  Auto-detection from `/sys/class/kfd/kfd/topology/nodes/*/properties` (`gfx_target_version`, no root / no ROCm required), with `rocminfo` as fallback.
+3.  Auto-detection from `/sys/class/kfd/kfd/topology/nodes/*/properties` (`gfx_target_version`, no root / no ROCm required), with `rocminfo` as fallback. If multiple GPUs are detected, the first detected arch is used (set `TORCH_ROCM_ARCH` to override).
 
 The detected arch is mapped to an available TheRock tarball name and verified with an HTTP probe; if no GPU-specific tarball is published, it falls back to `therock-dist-linux-multiarch-${ROCM_VERSION}.tar.gz`.
 
