@@ -1,0 +1,18 @@
+Package: rocm6.4
+Title: ROCm 6.4 Toolkit Libraries
+Version: 0.1.1
+Authors@R:
+    person("Christophe", "Regouby", , "christophe.regouby@free.fr", role = c("aut", "cre"))
+Description: Provides ROCm 6.4 native libraries (HIP runtime,
+    rocBLAS, hipBLAS, hipFFT, hipSPARSE, hipSOLVER, rocRAND, hipRAND, RCCL,
+    MIOpen, and development headers) by downloading pre-built binaries at
+    install time from repo.radeon.com. Intended to be used as a dependency by 
+    packages that require ROCm 6.4.
+SystemRequirements: Linux x86_64; not supported on macOS or Windows.
+Imports: stats, utils
+License: MIT + file LICENSE
+URL: https://github.com/mlverse/cudatoolkit
+BugReports: https://github.com/mlverse/cudatoolkit/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.2

@@ -1,0 +1,737 @@
+#!/bin/sh
+set -eu
+
+# Downloads ROCm toolkit components during package installation.
+# Supports two sources (set by inst/rocm-version.env):
+#   - apt: repo.radeon.com .deb packages (ROCm <= 6.x)
+#   - therock: TheRock tarballs from stable.repo.amd.com (ROCm >= 7.x)
+#
+# Component names and pinned versions are read from inst/components.tsv.
+#
+# Environment variables:
+#   ROCM_COMPONENTS      Comma-separated list of components to install (apt source).
+#                        TheRock tarballs are monolithic; selection only records
+#                        component markers for API compatibility.
+#                        Default: value from rocm-version.env. Use "all" for all.
+#   ROCM_PLATFORM        Only "linux-x64" is supported.
+#   ROCM_CACHE           Persistent download cache (default: ~/.cache/rocm).
+#   ROCM_APT_BASE        Override apt repository base URL (apt source).
+#   ROCM_THEROCK_BASE    Override TheRock tarball base URL (therock source).
+#   ROCM_THEROCK_TARBALL Override TheRock tarball filename (default: auto-detect).
+#   TORCH_ROCM_ARCH      GPU arch selector (e.g. gfx90a; public PyTorch name).
+#   HSA_OVERRIDE_GFX_VERSION Runtime gfx version fallback (e.g. 9.0.12).
+#   ROCM_PROGRESS        Force (1) or disable (0) the download progress bar.
+#                        Default: on, except in CI or when ROCM_NO_PROGRESS is set.
+#   ROCM_NO_PROGRESS     Disable the download progress bar (e.g. for logs).
+#   ROCM_CONNECT_TIMEOUT Seconds to wait for a connection (default: 60).
+#   ROCM_DOWNLOAD_TIMEOUT Overall transfer budget per attempt, in seconds
+#                        (default: 21600 = 6h). Downloads resume on retry.
+#   ROCM_RETRIES         Number of retries on network failure (default: 10).
+
+detect_platform() {
+  if [ -n "${ROCM_PLATFORM:-}" ]; then
+    case "$ROCM_PLATFORM" in
+      linux-x64) echo "x86_64" ;;
+      *)
+        echo "ERROR: Unsupported ROCM_PLATFORM: $ROCM_PLATFORM" >&2
+        exit 1
+        ;;
+    esac
+    return
+  fi
+
+  os=$(uname -s)
+  arch=$(uname -m)
+
+  case "$os" in
+    Linux)
+      case "$arch" in
+        x86_64) echo "x86_64" ;;
+        *)
+          echo "ERROR: ROCm packages are only available for Linux x86_64," >&2
+          echo "       got: $arch" >&2
+          exit 1
+          ;;
+      esac
+      ;;
+    *)
+      echo "ERROR: ROCm packages are only available on Linux, got: $os" >&2
+      exit 1
+      ;;
+  esac
+}
+
+# Map a gfx_target_version (from KFD topology) to a gfx arch name.
+# Encoding: major*10000 + minor*100 + stepping (e.g. 90012 -> gfx90c).
+gfx_from_target_version() {
+  v="$1"
+  case "$v" in
+    ''|*[!0-9]*|0) return 1 ;;
+  esac
+  major=$((v / 10000))
+  rem=$((v % 10000))
+  minor=$((rem / 100))
+  stepping=$((rem % 100))
+  if [ "$stepping" -le 9 ]; then
+    patch="$stepping"
+  else
+    # 10->a, 11->b, 12->c, ...
+    patch=$(awk -v n="$stepping" 'BEGIN{printf "%c", n + 87}')
+  fi
+  echo "gfx${major}${minor}${patch}"
+}
+
+# Map HSA_OVERRIDE_GFX_VERSION (M.m.p, e.g. 9.0.0 / 9.0.12) to gfx arch.
+gfx_from_hsa_override() {
+  ver="$1"
+  case "$ver" in
+    ''|*[!0-9.]*) return 1 ;;
+  esac
+  major=$(echo "$ver" | awk -F. '{print $1}')
+  minor=$(echo "$ver" | awk -F. '{print $2}')
+  stepping=$(echo "$ver" | awk -F. '{print $3}')
+  [ -n "$major" ] || return 1
+  [ -n "$minor" ] || minor=0
+  [ -n "$stepping" ] || stepping=0
+  case "$major$minor$stepping" in
+    *[!0-9]*) return 1 ;;
+  esac
+  if [ "$stepping" -le 9 ]; then
+    patch="$stepping"
+  else
+    patch=$(awk -v n="$stepping" 'BEGIN{printf "%c", n + 87}')
+  fi
+  echo "gfx${major}${minor}${patch}"
+}
+
+# Detect local AMD GPU gfx arch(es) (safe, no root, no ROCm required).
+detect_local_gfx() {
+  found=""
+  for prop in /sys/class/kfd/kfd/topology/nodes/*/properties; do
+    [ -f "$prop" ] || continue
+    simd=$(awk '/^simd_count[[:space:]]/{print $2; exit}' "$prop")
+    ver=$(awk '/^gfx_target_version[[:space:]]/{print $2; exit}' "$prop")
+    case "${simd:-0}" in ''|*[!0-9]*|0) continue ;; esac
+    case "${ver:-0}" in ''|*[!0-9]*|0) continue ;; esac
+    gfx=$(gfx_from_target_version "$ver") || continue
+    case " $found " in *" $gfx "*) ;; *) found="${found} ${gfx}" ;; esac
+  done
+
+  if [ -z "$found" ] && command -v rocminfo > /dev/null 2>&1; then
+    for gfx in $(rocminfo 2>/dev/null | sed -n 's/.*Name:[[:space:]]*\(gfx[0-9a-z]*\).*/\1/p'); do
+      case " $found " in *" $gfx "*) ;; *) found="${found} ${gfx}" ;; esac
+    done
+  fi
+
+  found=$(echo "$found" | awk '{$1=$1;print}')
+  [ -n "$found" ] || return 1
+  echo "$found"
+}
+
+# First gfx token from TORCH_ROCM_ARCH (public PyTorch build-time variable).
+gfx_from_torch_rocm_arch() {
+  archs="$1"
+  [ -n "$archs" ] || return 1
+  # split on ; , or whitespace
+  for token in $(echo "$archs" | tr ';,' '  '); do
+    case "$token" in
+      gfx[0-9a-zA-Z]*)
+        echo "$token" | tr 'A-Z' 'a-z'
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Candidate TheRock tarball names for a gfx arch (most specific first).
+therock_candidates() {
+  gfx="$1"; version="$2"
+  # exact arch name first (e.g. gfx90a, gfx908, gfx1151)
+  echo "therock-dist-linux-${gfx}-${version}.tar.gz"
+  case "$gfx" in
+    gfx942|gfx94*) echo "therock-dist-linux-gfx94X-dcgpu-${version}.tar.gz" ;;
+    gfx950)        echo "therock-dist-linux-gfx950-dcgpu-${version}.tar.gz" ;;
+    gfx110*)       echo "therock-dist-linux-gfx110X-all-${version}.tar.gz" ;;
+    gfx120*)       echo "therock-dist-linux-gfx120X-all-${version}.tar.gz" ;;
+    gfx115*)       echo "therock-dist-linux-gfx115X-all-${version}.tar.gz" ;;
+    gfx103*)       echo "therock-dist-linux-gfx103X-all-${version}.tar.gz" ;;
+    gfx101*)       echo "therock-dist-linux-gfx101X-dgpu-${version}.tar.gz" ;;
+    gfx125*)       echo "therock-dist-linux-gfx125X-dcgpu-${version}.tar.gz" ;;
+  esac
+  echo "therock-dist-linux-multiarch-${version}.tar.gz"
+}
+
+url_exists() {
+  url="$1"
+  if command -v curl > /dev/null 2>&1; then
+    curl -fsIL --connect-timeout 10 --max-time 20 -o /dev/null "$url" 2>/dev/null
+  elif command -v wget > /dev/null 2>&1; then
+    wget -q --spider --timeout=20 "$url" 2>/dev/null
+  else
+    return 1
+  fi
+}
+
+resolve_therock_tarball() {
+  base="$1"; version="$2"; explicit="$3"; cache_dir="${4:-}"
+  if [ -n "$explicit" ] && [ "$explicit" != "auto" ]; then
+    echo "$explicit"
+    return 0
+  fi
+
+  gfx=""
+  source=""
+  if [ -n "${TORCH_ROCM_ARCH:-}" ]; then
+    gfx=$(gfx_from_torch_rocm_arch "$TORCH_ROCM_ARCH" || true)
+    [ -n "$gfx" ] && source="TORCH_ROCM_ARCH"
+  fi
+  if [ -z "$gfx" ] && [ -n "${HSA_OVERRIDE_GFX_VERSION:-}" ]; then
+    gfx=$(gfx_from_hsa_override "$HSA_OVERRIDE_GFX_VERSION" || true)
+    [ -n "$gfx" ] && source="HSA_OVERRIDE_GFX_VERSION"
+  fi
+  if [ -z "$gfx" ]; then
+    gfx=$(detect_local_gfx || true)
+    [ -n "$gfx" ] && source="local GPU (/sys/class/kfd or rocminfo)"
+  fi
+
+  if [ -n "$gfx" ]; then
+    set -- $gfx
+    if [ "$#" -gt 1 ]; then
+      echo "* Detected multiple ROCm arches: $* (from ${source}); using $1 (set TORCH_ROCM_ARCH to override)." >&2
+    else
+      echo "* Detected ROCm arch: $1 (from ${source})" >&2
+    fi
+    for arch in "$@"; do
+      for name in $(therock_candidates "$arch" "$version"); do
+        if [ -n "$cache_dir" ] && [ -f "${cache_dir}/${name}" ] && [ -f "${cache_dir}/${name}.ok" ]; then
+          echo "* Selected cached TheRock tarball: ${name}" >&2
+          echo "$name"
+          return 0
+        fi
+        if url_exists "${base}/${name}"; then
+          echo "* Selected TheRock tarball: ${name}" >&2
+          echo "$name"
+          return 0
+        fi
+      done
+    done
+    echo "* No GPU-specific TheRock tarball found for $*; falling back to multiarch." >&2
+  else
+    echo "* No local AMD GPU detected (set TORCH_ROCM_ARCH or HSA_OVERRIDE_GFX_VERSION to select a GPU-specific tarball)." >&2
+  fi
+
+  echo "therock-dist-linux-multiarch-${version}.tar.gz"
+}
+
+# Downloaded artifacts can be several GB, so show a progress bar and resume
+# partial downloads. Progress is on by default, off in CI or via
+# ROCM_NO_PROGRESS; ROCM_PROGRESS=1/0 overrides both.
+use_progress() {
+  case "${ROCM_PROGRESS:-}" in
+    0|false|no|off) return 1 ;;
+    1|true|yes|on)  return 0 ;;
+  esac
+  for var in "${ROCM_NO_PROGRESS:-}" "${CI:-}"; do
+    case "$var" in
+      ""|0|false|no|off) ;;
+      *) return 1 ;;
+    esac
+  done
+  return 0
+}
+
+ROCM_CONNECT_TIMEOUT="${ROCM_CONNECT_TIMEOUT:-60}"
+ROCM_DOWNLOAD_TIMEOUT="${ROCM_DOWNLOAD_TIMEOUT:-21600}"
+ROCM_RETRIES="${ROCM_RETRIES:-10}"
+
+download_file() {
+  url="$1"; dest="$2"
+  if command -v curl > /dev/null 2>&1; then
+    # -C - resumes partial downloads; a stalled transfer is aborted after
+    # --speed-time and retried (resuming) instead of failing the whole run.
+    attempt=0
+    while :; do
+      if use_progress; then
+        curl -fL -S --progress-bar -C - \
+          --connect-timeout "$ROCM_CONNECT_TIMEOUT" \
+          --max-time "$ROCM_DOWNLOAD_TIMEOUT" \
+          --retry "$ROCM_RETRIES" --retry-delay 5 \
+          --speed-limit 1024 --speed-time 120 \
+          -o "$dest" "$url"
+      else
+        curl -fsSL -C - \
+          --connect-timeout "$ROCM_CONNECT_TIMEOUT" \
+          --max-time "$ROCM_DOWNLOAD_TIMEOUT" \
+          --retry "$ROCM_RETRIES" --retry-delay 5 \
+          --speed-limit 1024 --speed-time 120 \
+          -o "$dest" "$url"
+      fi
+      rc=$?
+
+      case "$rc" in
+        0) return 0 ;;
+        # 22 = HTTP error with -f (4xx/5xx): a retry will not help.
+        22) return "$rc" ;;
+        # Others are connection-level failures; retry with resume.
+      esac
+
+      attempt=$((attempt + 1))
+      if [ "$attempt" -ge "$ROCM_RETRIES" ]; then
+        return "$rc"
+      fi
+      echo "  Download interrupted (curl exit $rc); retrying $attempt/$ROCM_RETRIES..." >&2
+      sleep 5
+    done
+  elif command -v wget > /dev/null 2>&1; then
+    if use_progress; then
+      wget -c --progress=bar:force:noscroll \
+        --tries="$ROCM_RETRIES" --timeout="$ROCM_CONNECT_TIMEOUT" \
+        --read-timeout=120 --waitretry=5 \
+        -O "$dest" "$url"
+    else
+      wget -q -c \
+        --tries="$ROCM_RETRIES" --timeout="$ROCM_CONNECT_TIMEOUT" \
+        --read-timeout=120 --waitretry=5 \
+        -O "$dest" "$url"
+    fi
+  else
+    echo "ERROR: Neither curl nor wget found." >&2
+    exit 1
+  fi
+}
+
+# Extract a .deb without requiring root. Prefer dpkg-deb; fall back to
+# ar + tar so the package works on non-Debian distributions too.
+extract_deb() {
+  deb="$1"; dest="$2"
+  mkdir -p "$dest"
+
+  if command -v dpkg-deb > /dev/null 2>&1; then
+    dpkg-deb -x "$deb" "$dest"
+    return
+  fi
+
+  if ! command -v ar > /dev/null 2>&1; then
+    echo "ERROR: Cannot extract .deb files: install 'dpkg-deb' or 'ar'." >&2
+    exit 1
+  fi
+
+  member=$(ar t "$deb" | grep '^data\.tar' | head -1)
+  if [ -z "$member" ]; then
+    echo "ERROR: No data.tar member found in $deb." >&2
+    exit 1
+  fi
+
+  case "$member" in
+    *.xz)  ar p "$deb" "$member" | tar -xJf - -C "$dest" ;;
+    *.gz)  ar p "$deb" "$member" | tar -xzf - -C "$dest" ;;
+    *.bz2) ar p "$deb" "$member" | tar -xjf - -C "$dest" ;;
+    *.zst) ar p "$deb" "$member" | tar --zstd -xf - -C "$dest" ;;
+    *)     ar p "$deb" "$member" | tar -xf - -C "$dest" ;;
+  esac
+}
+
+extract_archive() {
+  archive="$1"; dest="$2"
+  mkdir -p "$dest"
+  case "$archive" in
+    *.deb) extract_deb "$archive" "$dest" ;;
+    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$dest" ;;
+    *.tar.xz) tar -xJf "$archive" -C "$dest" ;;
+    *.tar.zst) tar --zstd -xf "$archive" -C "$dest" ;;
+    *) tar -xf "$archive" -C "$dest" ;;
+  esac
+}
+
+find_therock_prefix() {
+  root="$1"
+  # TheRock tarballs usually extract to ./ with lib/include/bin at top level.
+  if [ -d "${root}/lib" ] || [ -d "${root}/include" ] || [ -d "${root}/bin" ]; then
+    echo "$root"
+    return 0
+  fi
+  prefix=$(find "$root" -maxdepth 3 \( -name 'lib' -o -name 'include' -o -name 'bin' \) -type d -print -quit 2>/dev/null)
+  if [ -n "$prefix" ]; then
+    dirname "$prefix"
+    return 0
+  fi
+  return 1
+}
+
+# Merge the contents of a directory (including dotfiles) into an existing
+# destination. Uses mv so the extracted payload is moved instead of duplicated
+# on disk before TMPDIR is discarded.
+move_contents() {
+  src="$1"; dst="$2"
+  mkdir -p "$dst"
+  for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
+    [ -e "$entry" ] || [ -L "$entry" ] || continue
+    mv "$entry" "$dst/"
+  done
+}
+
+therock_component_patterns() {
+  # Space-separated shell globs (matched against basenames) for TheRock payload.
+  # Keep patterns specific to avoid pulling unrelated libraries.
+  case "$1" in
+    core)      echo "rocm-core* rocm_version* .info*" ;;
+    runtime)   echo "libamdhip64* libhiprtc* libhiprtc-builtins* libamd_comgr* libhsa-runtime64* librocm_smi64* librocprofiler* librocroller* liboam* libhsakmt* libdrm_amdgpu* libnuma* libelf* librocm-core* libamd_smi* libgoamdsmi* librocm_kpack* libhipblaslt-detection* libcltrace* libOpenCL* libamdsminic* librocfft* libdevice* libhost* librocfft-device* amd_comgr* hsa-runtime64*" ;;
+    hip-dev)   echo "hip hipblas hipblas-common hipblaslt hipcub hipfft hiprand hipsolver hipsparse hipsparselt miopen rocblas rocrand rocsolver rocsparse rocprim rocthrust rccl half rocwmma hipcc hipconfig hipcc.pl hipdemangle* amdgcn* hip-lang*" ;;
+    rocblas)   echo "librocblas* rocblas*" ;;
+    hipblas)   echo "libhipblas* hipblas*" ;;
+    hipblaslt) echo "libhipblaslt* hipblaslt*" ;;
+    hipfft)    echo "libhipfft* libhipfftw* hipfft* rocfft*" ;;
+    hipsparse) echo "libhipsparse* hipsparse*" ;;
+    hipsolver) echo "libhipsolver* hipsolver*" ;;
+    rocrand)   echo "librocrand* rocrand*" ;;
+    hiprand)   echo "libhiprand* hiprand*" ;;
+    miopen)    echo "libMIOpen* MIOpen* miopen*" ;;
+    rccl)      echo "librccl* rccl*" ;;
+    rocthrust) echo "thrust* rocthrust*" ;;
+    hipcub)    echo "hipcub* cub*" ;;
+    rocprim)   echo "rocprim*" ;;
+    rocminfo)  echo "rocminfo* rocm_agent_enumerator* rocminfo*" ;;
+    *)         echo "" ;;
+  esac
+}
+
+therock_name_matches() {
+  name="$1"; patterns="$2"
+  for pat in $patterns; do
+    case "$name" in
+      $pat) return 0 ;;
+    esac
+  done
+  return 1
+}
+
+install_from_prefix() {
+  component="$1"; prefix="$2"; extract="$3"; patterns="${4:-}"
+  pkgdir="inst/rocm/${component}"
+  mkdir -p "$pkgdir"
+
+  for dir in $(echo "$extract" | tr ',' ' '); do
+    [ -d "${prefix}/${dir}" ] || continue
+    if [ "$dir" = "lib" ]; then
+      # Keep CMake package files under the component, merge the rest into
+      # the shared lib directory so a single lib_path() works for everything.
+      for entry in "${prefix}/lib"/*; do
+        [ -e "$entry" ] || continue
+        base=$(basename "$entry")
+        if [ "$base" = "cmake" ]; then
+          if [ -z "$patterns" ]; then
+            mkdir -p "${pkgdir}/lib"
+            mv "$entry" "${pkgdir}/lib/"
+          else
+            for cm in "${entry}"/*; do
+              [ -e "$cm" ] || continue
+              cm_base=$(basename "$cm")
+              therock_name_matches "$cm_base" "$patterns" || continue
+              mkdir -p "${pkgdir}/lib/cmake"
+              cp -a "$cm" "${pkgdir}/lib/cmake/"
+            done
+          fi
+          continue
+        fi
+        if [ -n "$patterns" ] && ! therock_name_matches "$base" "$patterns"; then
+          continue
+        fi
+        if [ -n "$patterns" ]; then cp -a "$entry" inst/lib/; else mv "$entry" inst/lib/; fi
+      done
+    elif [ "$dir" = "include" ]; then
+      # Mirror /opt/rocm/include: headers are namespaced by component
+      # (include/hip, include/rocblas, ...) so a single include root works.
+      if [ -z "$patterns" ]; then
+        move_contents "${prefix}/include" inst/include
+      else
+        for entry in "${prefix}/include"/* "${prefix}/include"/.[!.]* "${prefix}/include"/..?*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base=$(basename "$entry")
+          therock_name_matches "$base" "$patterns" || continue
+          cp -a "$entry" inst/include/
+        done
+      fi
+    elif [ "$dir" = "bin" ]; then
+      mkdir -p "${pkgdir}/bin"
+      for entry in "${prefix}/bin"/*; do
+        [ -e "$entry" ] || continue
+        base=$(basename "$entry")
+        if [ -n "$patterns" ] && ! therock_name_matches "$base" "$patterns"; then
+          continue
+        fi
+        if [ -n "$patterns" ]; then cp -a "$entry" "${pkgdir}/bin/"; else mv "$entry" "${pkgdir}/bin/"; fi
+      done
+    elif [ "$dir" = ".info" ]; then
+      # Metadata is small; keep under component and replicate to shared root.
+      mkdir -p inst/.info
+      cp -a "${prefix}/.info" "$pkgdir/"
+      cp -a "$pkgdir/.info/." inst/.info/
+    elif [ "$dir" = "share" ]; then
+      mkdir -p "${pkgdir}/share"
+      if [ -z "$patterns" ]; then
+        move_contents "${prefix}/share" "${pkgdir}/share"
+      else
+        for entry in "${prefix}/share"/* "${prefix}/share"/.[!.]* "${prefix}/share"/..?*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base=$(basename "$entry")
+          therock_name_matches "$base" "$patterns" || continue
+          cp -a "$entry" "${pkgdir}/share/"
+        done
+      fi
+    else
+      if [ -n "$patterns" ]; then
+        mkdir -p "${pkgdir}/${dir}"
+        for entry in "${prefix}/${dir}"/* "${prefix}/${dir}"/.[!.]* "${prefix}/${dir}"/..?*; do
+          [ -e "$entry" ] || [ -L "$entry" ] || continue
+          base=$(basename "$entry")
+          therock_name_matches "$base" "$patterns" || continue
+          cp -a "$entry" "${pkgdir}/${dir}/"
+        done
+      else
+        mv "${prefix}/${dir}" "$pkgdir/"
+      fi
+    fi
+  done
+
+  # Expose ROCm version metadata next to each component (when not already
+  # handled by the loop above).
+  if [ -d "${prefix}/.info" ] && [ ! -d "${pkgdir}/.info" ]; then
+    mkdir -p inst/.info
+    cp -a "${prefix}/.info" "$pkgdir/"
+    cp -a "$pkgdir/.info/." inst/.info/ 2>/dev/null || true
+  fi
+  if [ -f "${prefix}/share/rocm-core/.info/version" ] && [ ! -f "${pkgdir}/.info/version" ]; then
+    mkdir -p "${pkgdir}/.info" inst/.info
+    cp "${prefix}/share/rocm-core/.info/version" "${pkgdir}/.info/version"
+    cp "${prefix}/share/rocm-core/.info/version" "inst/.info/version" 2>/dev/null || true
+  fi
+
+  if echo "$extract" | grep -q "bin"; then
+    chmod +x "${pkgdir}"/bin/* 2>/dev/null || true
+  fi
+}
+
+# Capture user-provided override before sourcing the package defaults.
+ROCM_THEROCK_TARBALL_USER_SET="${ROCM_THEROCK_TARBALL+yes}"
+ROCM_THEROCK_TARBALL_USER="${ROCM_THEROCK_TARBALL:-}"
+
+if [ -f inst/rocm-version.env ]; then
+  . inst/rocm-version.env
+fi
+# A user-supplied env var wins over the package default (empty means auto).
+if [ "$ROCM_THEROCK_TARBALL_USER_SET" = "yes" ]; then
+  ROCM_THEROCK_TARBALL="$ROCM_THEROCK_TARBALL_USER"
+fi
+ROCM_SOURCE="${ROCM_SOURCE:-apt}"
+ROCM_APT_BASE="${ROCM_APT_BASE:-https://repo.radeon.com/rocm/apt/6.4}"
+ROCM_THEROCK_BASE="${ROCM_THEROCK_BASE:-https://stable.repo.amd.com/rocm/core/tarball}"
+ROCM_CACHE="${ROCM_CACHE:-${HOME:-/tmp}/.cache/rocm}"
+
+PLATFORM=$(detect_platform) || exit 1
+TMPDIR=$(mktemp -d)
+trap "rm -rf '$TMPDIR'" EXIT
+
+SELECTED_COMPONENTS="${ROCM_COMPONENTS:-}"
+if [ -z "$SELECTED_COMPONENTS" ]; then
+  SELECTED_COMPONENTS="${ROCM_DEFAULT_COMPONENTS:-}"
+fi
+case "$SELECTED_COMPONENTS" in
+  all) SELECTED_COMPONENTS="" ;;
+esac
+
+is_selected() {
+  comp="$1"
+  [ -z "$SELECTED_COMPONENTS" ] && return 0
+  echo ",$SELECTED_COMPONENTS," | grep -q ",${comp},"
+}
+
+echo "=== ROCm Toolkit ==="
+echo "* Platform: ${PLATFORM}"
+echo "* Source: ${ROCM_SOURCE}"
+if [ -n "$SELECTED_COMPONENTS" ]; then
+  echo "* Components: ${SELECTED_COMPONENTS}"
+fi
+echo ""
+
+mkdir -p inst/lib inst/include inst/rocm
+
+if [ "$ROCM_SOURCE" = "therock" ]; then
+  mkdir -p "$ROCM_CACHE"
+  if [ -n "$SELECTED_COMPONENTS" ]; then
+    echo "* Note: TheRock tarballs are monolithic; ROCM_COMPONENTS filters installed files after extraction but does not reduce download size."
+  fi
+  archive_name=$(resolve_therock_tarball "$ROCM_THEROCK_BASE" "$ROCM_VERSION" "${ROCM_THEROCK_TARBALL_USER:-}" "$ROCM_CACHE")
+  archive_path="${ROCM_CACHE}/${archive_name}"
+  archive_ok="${archive_path}.ok"
+  if [ -f "$archive_ok" ] && [ -f "$archive_path" ]; then
+    echo "* Using cached ${archive_name}"
+  else
+    echo "* Downloading ${archive_name} (resuming if a partial file exists)..."
+    if ! download_file "${ROCM_THEROCK_BASE}/${archive_name}" "$archive_path"; then
+      echo "  ERROR: Failed to download ${archive_name}." >&2
+      echo "  Partial file kept in ${archive_path}; rerun to resume." >&2
+      exit 1
+    fi
+  fi
+  root="${TMPDIR}/therock"
+  mkdir -p "$root"
+  echo "* Extracting ${archive_name}..."
+  if ! extract_archive "$archive_path" "$root"; then
+    echo "  ERROR: Failed to extract ${archive_name} (corrupt or truncated)." >&2
+    rm -f "$archive_path"
+    exit 1
+  fi
+  touch "$archive_ok"
+  prefix=$(find_therock_prefix "$root") || {
+    echo "  ERROR: Could not locate ROCm prefix in ${archive_name}." >&2
+    exit 1
+  }
+
+  # TheRock tarball is monolithic (downloaded once), but we can filter what
+  # gets installed from the extracted payload using ROCM_COMPONENTS.
+  if [ -z "$SELECTED_COMPONENTS" ]; then
+    echo "* Installing full ROCm payload (all components)..."
+    if ! install_from_prefix "core" "$prefix" "lib,include,bin,share,.info"; then
+      echo "  ERROR: Failed to install ROCm payload from ${archive_name}." >&2
+      exit 1
+    fi
+    tail -n +2 inst/components.tsv > "${TMPDIR}/components.tsv"
+    while IFS="	" read -r component pkg version filename extract linux_only; do
+      [ -z "$component" ] && continue
+      mkdir -p "inst/rocm/${component}/.info"
+      if [ -f "inst/.info/version" ]; then
+        cp "inst/.info/version" "inst/rocm/${component}/.info/version"
+      fi
+    done < "${TMPDIR}/components.tsv"
+    echo "  Done."
+  else
+    tail -n +2 inst/components.tsv > "${TMPDIR}/components.tsv"
+    while IFS="	" read -r component pkg version filename extract linux_only; do
+      [ -z "$component" ] && continue
+      if ! is_selected "$component"; then
+        echo "* Skipping ${component} (not selected)"
+        continue
+      fi
+      patterns=$(therock_component_patterns "$component")
+      if [ -z "$patterns" ]; then
+        echo "* Warning: no TheRock install pattern for ${component}; skipping payload copy (marker only)." >&2
+        mkdir -p "inst/rocm/${component}/.info"
+        continue
+      fi
+      echo "* Installing ${component} (filtered from ${archive_name})..."
+      if ! install_from_prefix "$component" "$prefix" "$extract" "$patterns"; then
+        echo "  ERROR: Failed to install ${component} from ${archive_name}." >&2
+        exit 1
+      fi
+      echo "  Done."
+    done < "${TMPDIR}/components.tsv"
+  fi
+else
+  # Read components.tsv (skip header) and install each component
+  tail -n +2 inst/components.tsv > "${TMPDIR}/components.tsv"
+  while IFS="	" read -r component deb_package version filename extract linux_only; do
+    [ -z "$component" ] && continue
+
+    if ! is_selected "$component"; then
+      echo "* Skipping ${component} (not selected)"
+      continue
+    fi
+
+    echo "* Installing ${component} (${deb_package} ${version})..."
+
+    deb_name=$(basename "$filename")
+    mkdir -p "$ROCM_CACHE"
+    deb_path="${ROCM_CACHE}/${deb_name}"
+
+    if [ ! -f "$deb_path" ]; then
+      echo "  Downloading ${deb_name}..."
+      if ! download_file "${ROCM_APT_BASE}/${filename}" "$deb_path"; then
+        echo "  ERROR: Failed to download ${deb_name}." >&2
+        exit 1
+      fi
+    fi
+
+    root="${TMPDIR}/root_${component}"
+    if ! extract_deb "$deb_path" "$root"; then
+      echo "  ERROR: Failed to extract ${deb_name} (corrupt or truncated)." >&2
+      rm -f "$deb_path"
+      exit 1
+    fi
+
+    prefix=""
+    [ -n "${ROCM_PREFIX:-}" ] && prefix="${root}/${ROCM_PREFIX}"
+    if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
+      prefix=$(find "$root" -maxdepth 3 -type d -name 'rocm-*' -print -quit)
+    fi
+    if [ -z "$prefix" ] || [ ! -d "$prefix" ]; then
+      echo "  ERROR: Could not locate the ROCm prefix in ${deb_name}." >&2
+      exit 1
+    fi
+
+    if ! install_from_prefix "$component" "$prefix" "$extract"; then
+      echo "  ERROR: Failed to install ${component} from ${deb_name}." >&2
+      exit 1
+    fi
+
+    rm -rf "$root"
+    echo "  Done."
+  done < "${TMPDIR}/components.tsv"
+fi
+
+# Copy .info/version into every component so `include_path(comp)/../.info`
+# resolves (used by tools/kit-lib.sh to verify the ROCm SDK version).
+if [ -f "inst/rocm/core/.info/version" ]; then
+  mkdir -p inst/.info
+  cp "inst/rocm/core/.info/version" "inst/.info/version"
+elif [ -n "${ROCM_VERSION:-}" ]; then
+  mkdir -p inst/.info
+  printf '%s\n' "$ROCM_VERSION" > "inst/.info/version"
+fi
+if [ -f "inst/.info/version" ]; then
+  for d in inst/rocm/*/; do
+    [ -d "$d" ] || continue
+    mkdir -p "${d}.info"
+    cp "inst/.info/version" "${d}.info/version"
+  done
+fi
+
+get_patchelf() {
+  command -v patchelf > /dev/null 2>&1 && { echo "patchelf"; return 0; }
+
+  PATCHELF_VERSION="0.17.2.2"
+  case "$(uname -m)" in
+    x86_64)
+      PATCHELF_URL="https://files.pythonhosted.org/packages/f2/f9/e070956e350ccdfdf059251836f757ad91ac0c01b0ba3e033ea7188d8d42/patchelf-0.17.2.2-py3-none-manylinux1_x86_64.manylinux_2_5_x86_64.musllinux_1_1_x86_64.whl"
+      ;;
+    *) return 1 ;;
+  esac
+
+  PATCHELF_DIR="${TMPDIR}/patchelf"
+  PATCHELF_WHL="${PATCHELF_DIR}/patchelf.whl"
+  mkdir -p "$PATCHELF_DIR"
+  download_file "$PATCHELF_URL" "$PATCHELF_WHL" || return 1
+  command -v unzip > /dev/null 2>&1 || return 1
+  unzip -q -o "$PATCHELF_WHL" "patchelf-${PATCHELF_VERSION}.data/scripts/patchelf" -d "$PATCHELF_DIR" || return 1
+  chmod +x "${PATCHELF_DIR}/patchelf-${PATCHELF_VERSION}.data/scripts/patchelf"
+  echo "${PATCHELF_DIR}/patchelf-${PATCHELF_VERSION}.data/scripts/patchelf"
+}
+
+PATCHELF_BIN=$(get_patchelf || true)
+if [ -n "$PATCHELF_BIN" ]; then
+  echo "* Patching RPATH with \$ORIGIN (--force-rpath so it takes precedence over LD_LIBRARY_PATH)..."
+  for so in inst/lib/*.so*; do
+    [ -f "$so" ] || continue
+    "$PATCHELF_BIN" --force-rpath \
+      --set-rpath '$ORIGIN:$ORIGIN/rocm_sysdeps/lib:$ORIGIN/host-math/lib' \
+      "$so" 2>/dev/null || true
+  done
+  echo "  Done."
+else
+  echo "* WARNING: Could not obtain patchelf, skipping RUNPATH patching."
+  echo "  Install patchelf for reliable ROCm library loading when"
+  echo "  LD_LIBRARY_PATH contains other ROCm installations."
+fi
+
+echo ""
+echo "=== All components installed successfully ==="
