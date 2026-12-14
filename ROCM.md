@@ -47,9 +47,12 @@ ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=all R CMD INSTALL rocm6.4
 ROCM_CACHE=~/.cache/rocm ROCM_COMPONENTS=all R CMD INSTALL rocm10.0
 ```
 
-### GPU-specific TheRock tarball (ROCm 10.x)
+### Selecting a GPU-specific TheRock tarball (ROCm 10.x)
 
-ROCM 10.x package tentativaly detect local ROCm GPU to download a single GPU-specific architecture to avoid the multi-arch tarball when possible. If detection fails or if you have to override the GPU gfx model, you can use:
+The default multiarch TheRock tarball is large (about 8.8 GB to download for ROCm 10.0.0, 2x20GB more for extract and installed; plan for several tens of GB of free disk space).
+The ROCm 10.x package attempts to detect the local AMD GPU and downloads a matching GPU-specific tarball when available, with a much smaller size than the multiarch tarball.
+
+If detection fails or if you need to override the GPU gfx model, you can use:
 
 +----------------------------+-------------+--------------------------------------------------------+
 | Variable                   | Default     | Purpose                                                |
