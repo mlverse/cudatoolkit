@@ -3,10 +3,11 @@ core	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	share,.info	yes
 runtime	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
 hip-dev	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include,bin	yes
 rocblas	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
-hipblas	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hipblas	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include,lib	yes
+hipblaslt	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include,lib	yes
 hipfft	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
-hipsparse	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
-hipsolver	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
+hipsparse	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include,lib	yes
+hipsolver	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	include,lib	yes
 rocrand	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
 hiprand	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
 miopen	therock	10.0.0	therock-dist-linux-multiarch-10.0.0.tar.gz	lib	yes
