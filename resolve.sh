@@ -11,6 +11,7 @@ for pkg_dir in "$SCRIPT_DIR"/cuda*/; do
   pkg=$(basename "$pkg_dir")
 
   # Read version info
+  unset NVJITLINK_VERSION
   . "$pkg_dir/inst/cuda-version.env"
   echo "=== Resolving ${pkg} (toolkit ${TOOLKIT_VERSION}) ==="
 
@@ -59,9 +60,9 @@ for pkg_dir in "$SCRIPT_DIR"/cuda*/; do
     CUDNN_PKG="nvidia_cudnn_cu${CUDA_MAJOR}"
     NCCL_PKG="nvidia_nccl_cu${CUDA_MAJOR}"
     NVSHMEM_PKG="nvidia_nvshmem_cu${CUDA_MAJOR}"
-    CUDNN_SUBDIR="${WHEEL_SUBDIR}"
-    NCCL_SUBDIR="${WHEEL_SUBDIR}"
-    NVSHMEM_SUBDIR="${WHEEL_SUBDIR}"
+    CUDNN_SUBDIR="cudnn"
+    NCCL_SUBDIR="nccl"
+    NVSHMEM_SUBDIR="nvshmem"
   fi
 
   # Extract pinned versions from cuda-toolkit metadata
@@ -74,6 +75,9 @@ for pkg_dir in "$SCRIPT_DIR"/cuda*/; do
   echo "$TOOLKIT_COMPONENTS" | while read -r comp pkg subdir extract linux_only; do
     [ -z "$comp" ] && continue
     ver=$(grep "^${pkg}=" /tmp/versions.txt | head -1 | cut -d= -f2)
+    if [ "$comp" = "nvjitlink" ] && [ -n "$NVJITLINK_VERSION" ]; then
+      ver="$NVJITLINK_VERSION"
+    fi
     if [ -n "$ver" ]; then
       printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$comp" "$pkg" "$ver" "$subdir" "$extract" "$linux_only" >> "$pkg_dir/inst/components.tsv"
     fi
